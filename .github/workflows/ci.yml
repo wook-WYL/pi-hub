@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+      - name: Format check
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Cross-compile required targets
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux   GOARCH=amd64         go build -o /tmp/pc-server-linux-amd64       ./cmd/pc-server
+          GOOS=windows GOARCH=amd64         go build -o /tmp/pc-server-windows-amd64.exe ./cmd/pc-server
+          GOOS=linux   GOARCH=arm64         go build -o /tmp/pi-agent-linux-arm64        ./cmd/pi-agent
+          GOOS=linux   GOARCH=arm GOARM=7   go build -o /tmp/pi-agent-linux-armv7        ./cmd/pi-agent
