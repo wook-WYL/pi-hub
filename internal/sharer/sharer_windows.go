@@ -80,6 +80,8 @@ func (s *windowsSharer) Privilege() model.PrivilegeInfo {
 func runPS(ctx context.Context, script string, env map[string]string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+		"$OutputEncoding=[System.Text.Encoding]::UTF8; " + script
 	cmd := exec.CommandContext(ctx, "powershell.exe",
 		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
 	cmd.Env = os.Environ()
@@ -192,19 +194,30 @@ if ($nat) {
   Write-Output 'NAT_CREATED'
 }
 # Routing between the downlink and uplink must be enabled or the
-# NAT has nothing to forward.
-Set-NetIPInterface -InterfaceAlias $env:PIHUB_DOWNLINK -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
-if ($env:PIHUB_UPLINK) {
-  Set-NetIPInterface -InterfaceAlias $env:PIHUB_UPLINK -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
-}
+# NAT has nothing to forward. Best effort: never abort sharing.
+try {
+  Set-NetIPInterface -InterfaceAlias $env:PIHUB_DOWNLINK -AddressFamily IPv4 -Forwarding Enabled -ErrorAction Stop
+  if ($env:PIHUB_UPLINK) {
+    Set-NetIPInterface -InterfaceAlias $env:PIHUB_UPLINK -AddressFamily IPv4 -Forwarding Enabled -ErrorAction Stop
+  }
+} catch { Write-Output "FORWARDING_WARN: $($_.Exception.Message)" }
 # Direct-cable networks are usually "Public" profile, so the
 # firewall would otherwise drop DHCP requests and agent heartbeats.
+# Best effort with netsh fallback; failure only warns (discovery
+# also works via active HTTP probing).
 foreach ($rule in @(
   @{ Name = 'PiHub-DHCP';      Port = 67;    Remote = '192.168.137.0/24' },
   @{ Name = 'PiHub-Discovery'; Port = 45678; Remote = 'LocalSubnet' }
 )) {
-  if (-not (Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol UDP -LocalPort $rule.Port -RemoteAddress $rule.Remote -Profile Any | Out-Null
+  try {
+    if (-not (Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
+      New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol UDP -LocalPort $rule.Port -RemoteAddress $rule.Remote -Profile Any -ErrorAction Stop | Out-Null
+    }
+  } catch {
+    $remote = $rule.Remote
+    if ($remote -eq 'LocalSubnet') { $remote = 'localsubnet' }
+    netsh advfirewall firewall add rule name="$($rule.Name)" dir=in action=allow protocol=UDP localport=$($rule.Port) remoteip=$remote profile=any | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Output "FIREWALL_WARN: $($rule.Name): $($_.Exception.Message)" }
   }
 }
 Write-Output 'FIREWALL_OK'
@@ -212,6 +225,11 @@ Write-Output 'FIREWALL_OK'
 	out, err := runPS(ctx, script, map[string]string{"PIHUB_DOWNLINK": downlink, "PIHUB_UPLINK": uplink})
 	if err != nil {
 		return s.fail(uplink, downlink, fmt.Errorf("配置 NetNat 失败: %w（请确认 Windows 版本支持 NetNat、WinNAT 服务可用，且没有其它软件占用 192.168.137.0/24）", err))
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "_WARN:") {
+			note = strings.TrimSpace(note + "（警告：" + strings.TrimSpace(line) + "）")
+		}
 	}
 	s.addedStaticIP = strings.Contains(out, "STATIC_ADDED")
 	s.createdNat = strings.Contains(out, "NAT_CREATED")

@@ -99,6 +99,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/interfaces", s.handleInterfaces)
 	mux.HandleFunc("GET /api/devices", s.handleDevices)
+	mux.HandleFunc("POST /api/devices/manual", s.handleManualDevice)
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
 	mux.HandleFunc("POST /api/share/config", s.handleShareConfig)
@@ -233,6 +234,7 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 			if st := s.sharer.Status(); st.Active && st.Subnet != "" {
 				_ = discovery.ProbeSubnet(ctx, st.Subnet)
 			}
+			s.scanShareSubnetAgents(ctx)
 		case <-sshTicker.C:
 			s.discovery.ProbeSSH(ctx)
 			s.probeAgents(ctx)
@@ -807,4 +809,96 @@ func (s *Server) probeAgents(ctx context.Context) {
 			s.discovery.MarkAgent(ip, port)
 		}
 	}
+}
+
+// probeAgentAt checks /healthz (and /api/info for hostname/model
+// when unauthenticated) at ip:port and upserts the device.
+func (s *Server) probeAgentAt(ctx context.Context, ip string, port int) bool {
+	if port <= 0 {
+		port = 18080
+	}
+	client := &http.Client{Timeout: 900 * time.Millisecond}
+	base := "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	hostname, modelName, ethMAC := "", "", ""
+	if req2, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/info", nil); err == nil {
+		if resp2, err := client.Do(req2); err == nil {
+			var env struct {
+				Data struct {
+					Hostname string `json:"hostname"`
+					Model    string `json:"model"`
+					EthMAC   string `json:"eth_mac"`
+				} `json:"data"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp2.Body, 64<<10)).Decode(&env)
+			resp2.Body.Close()
+			hostname, modelName, ethMAC = env.Data.Hostname, env.Data.Model, env.Data.EthMAC
+		}
+	}
+	s.discovery.UpsertProbedAgent(ip, hostname, modelName, ethMAC, port)
+	return true
+}
+
+// scanShareSubnetAgents actively HTTP-probes the fixed sharing
+// subnets for pi-agents when none is known yet. This makes the
+// device card appear even if UDP heartbeats are firewalled and
+// sharing was enabled manually via Windows ICS.
+func (s *Server) scanShareSubnetAgents(ctx context.Context) {
+	for _, d := range s.discovery.List() {
+		if d.HasAgent && d.Online {
+			return // already have a live agent; heartbeats/probes suffice
+		}
+	}
+	sem := make(chan struct{}, 32)
+	var wg sync.WaitGroup
+	for _, prefix := range []string{"192.168.137.", "10.42.0."} {
+		for i := 2; i <= 254; i++ {
+			ip := prefix + strconv.Itoa(i)
+			wg.Add(1)
+			go func(ip string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				s.probeAgentAt(ctx, ip, 18080)
+			}(ip)
+		}
+	}
+	wg.Wait()
+}
+
+// handleManualDevice registers a manually entered device IP: probes
+// its agent and upserts a device card so it shows in the list.
+func (s *Server) handleManualDevice(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IP   string `json:"ip"`
+		Port int    `json:"port"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	ip := net.ParseIP(strings.TrimSpace(body.IP))
+	if ip == nil || !(ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "ip must be a private IPv4 address")
+		return
+	}
+	found := s.probeAgentAt(r.Context(), ip.String(), body.Port)
+	writeJSON(w, http.StatusOK, model.OK(map[string]any{
+		"ip": ip.String(), "agent_found": found,
+	}))
 }

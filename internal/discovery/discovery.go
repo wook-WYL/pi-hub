@@ -419,3 +419,46 @@ func (s *Store) MarkAgent(ip string, port int) {
 		}
 	}
 }
+
+// UpsertProbedAgent creates or refreshes a device confirmed by an
+// active HTTP probe (healthz/info), for when UDP heartbeats are
+// firewalled and ARP has not surfaced the device either.
+func (s *Store) UpsertProbedAgent(ip, hostname, modelName, ethMAC string, port int) {
+	now := s.now().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		if d.EthIP == ip || d.WlanIP == ip || d.SourceIP == ip ||
+			(ethMAC != "" && normalizeMAC(d.EthMAC) == normalizeMAC(ethMAC)) {
+			d.HasAgent = true
+			d.LastHeartbeat = now
+			d.LastSeen = now
+			if port > 0 {
+				d.AgentPort = port
+			}
+			if hostname != "" && (d.Hostname == "" || len(d.Hostname) > 8 && d.Hostname[:8] == "unknown ") {
+				d.Hostname = hostname
+			}
+			if modelName != "" {
+				d.Model = modelName
+			}
+			if d.EthMAC == "" {
+				d.EthMAC = normalizeMAC(ethMAC)
+			}
+			return
+		}
+	}
+	id := "probe-" + ip
+	if hostname == "" {
+		hostname = ip
+	}
+	if port <= 0 {
+		port = 18080
+	}
+	s.devices[id] = &model.Device{
+		DeviceID: id, Hostname: hostname, Model: modelName,
+		EthIP: ip, EthMAC: normalizeMAC(ethMAC), AgentPort: port,
+		LastSeen: now, LastHeartbeat: now, Source: "agent-probe",
+		HasAgent: true,
+	}
+}

@@ -724,11 +724,21 @@ function manualDevice() {
   if (!ip) { toast("请先输入设备 IP"); return null; }
   return { device_id: "manual-" + ip, hostname: ip, eth_ip: ip, agent_port: 18080, has_agent: true };
 }
+async function registerManual(d) {
+  try {
+    await api("/api/devices/manual", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ip: d.eth_ip, port: d.agent_port }),
+    });
+    loadDevices();
+  } catch (e) { /* card registration is best effort */ }
+}
 $("manualSSHBtn").addEventListener("click", () => {
   const d = manualDevice();
-  if (d) openSSH(d);
+  if (d) { registerManual(d); openSSH(d); }
 });
 $("manualWifiBtn").addEventListener("click", () => {
   const d = manualDevice();
-  if (d) openWifi(d);
+  if (d) { registerManual(d); openWifi(d); }
 });

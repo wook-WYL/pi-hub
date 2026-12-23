@@ -47,11 +47,16 @@ func setConsoleTitle(title string) {
 // ensureDiscoveryFirewall adds an inbound UDP 45678 rule so agent
 // heartbeats are not dropped on "Public" profile direct-cable
 // networks. Needs administrator rights; failure is logged by the
-// caller and sharing setup retries it.
+// caller and sharing setup retries it. Falls back to netsh, which
+// succeeds on some systems where New-NetFirewallRule fails.
 func ensureDiscoveryFirewall() error {
-	script := "if (-not (Get-NetFirewallRule -DisplayName 'PiHub-Discovery' -ErrorAction SilentlyContinue)) { " +
+	script := "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+		"try { if (-not (Get-NetFirewallRule -DisplayName 'PiHub-Discovery' -ErrorAction SilentlyContinue)) { " +
 		"New-NetFirewallRule -DisplayName 'PiHub-Discovery' -Direction Inbound -Action Allow -Protocol UDP " +
-		"-LocalPort 45678 -RemoteAddress LocalSubnet -Profile Any | Out-Null }"
+		"-LocalPort 45678 -RemoteAddress LocalSubnet -Profile Any -ErrorAction Stop | Out-Null } } " +
+		"catch { netsh advfirewall firewall add rule name=\"PiHub-Discovery\" dir=in action=allow " +
+		"protocol=UDP localport=45678 remoteip=localsubnet profile=any | Out-Null; " +
+		"if ($LASTEXITCODE -ne 0) { throw $_ } }"
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
