@@ -153,8 +153,28 @@ func (s *windowsSharer) enableNetNat(ctx context.Context, uplink, downlink, note
 	script := `
 $ErrorActionPreference = 'Stop'
 $adapter = Get-NetAdapter -Name $env:PIHUB_DOWNLINK -ErrorAction Stop
-$existing = Get-NetIPAddress -InterfaceAlias $env:PIHUB_DOWNLINK -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-  Where-Object { $_.IPAddress -eq '192.168.137.1' }
+# 192.168.137.1 may already exist on a *different* adapter (left
+# over from a previous Pi-Hub run on another NIC, or from Windows
+# ICS / mobile hotspot). New-NetIPAddress then fails with
+# "Instance MSFT_NetIPAddress already exists" even though the
+# downlink itself is clean, so check every adapter first.
+$all = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+  Where-Object { $_.IPAddress -eq '192.168.137.1' })
+foreach ($ip in $all) {
+  if ($ip.InterfaceAlias -eq $env:PIHUB_DOWNLINK) { continue }
+  $other = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex -ErrorAction SilentlyContinue
+  if ($other -and $other.Status -eq 'Up') {
+    throw "192.168.137.1 已被网卡「$($ip.InterfaceAlias)」占用（常见原因：Windows 移动热点或 ICS 共享正在使用）。请先关闭移动热点/其它共享，或在管理员 PowerShell 运行 Remove-NetIPAddress -InterfaceAlias '$($ip.InterfaceAlias)' -IPAddress 192.168.137.1 -Confirm:False 后重试。"
+  }
+  # Stale address on a disconnected adapter: safe to clean up.
+  Remove-NetIPAddress -InterfaceIndex $ip.InterfaceIndex -IPAddress '192.168.137.1' -Confirm:$false -ErrorAction SilentlyContinue
+  Write-Output 'STATIC_REMOVED_STALE'
+}
+$existing = @($all | Where-Object { $_.InterfaceAlias -eq $env:PIHUB_DOWNLINK })
+if ($existing -and $existing[0].PrefixLength -ne 24) {
+  Remove-NetIPAddress -InterfaceAlias $env:PIHUB_DOWNLINK -IPAddress '192.168.137.1' -Confirm:$false
+  $existing = @()
+}
 if (-not $existing) {
   New-NetIPAddress -InterfaceAlias $env:PIHUB_DOWNLINK -IPAddress '192.168.137.1' -PrefixLength 24 | Out-Null
   Write-Output 'STATIC_ADDED'
