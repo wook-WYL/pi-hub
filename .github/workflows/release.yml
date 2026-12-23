@@ -1,0 +1,64 @@
+name: Release
+
+# Push a tag like v0.1.0 (or run manually with a version) to build all
+# binaries and publish them as a GitHub Release for direct download.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. v0.1.0"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test
+        run: go test ./...
+      - name: Build release binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/build.sh
+      - name: Package
+        run: |
+          cd dist
+          tar -czf "pi-hub-${{ steps.version.outputs.version }}-linux.tar.gz" \
+            pc-server-linux-amd64 pc-server-linux-arm64 \
+            pi-agent-linux-amd64 pi-agent-linux-arm64 pi-agent-linux-armv7 \
+            install-agent.sh README.md SHA256SUMS.txt
+          zip -q "pi-hub-${{ steps.version.outputs.version }}-windows.zip" \
+            pc-server-windows-amd64.exe pc-server-windows-arm64.exe \
+            README.md SHA256SUMS.txt
+          ls -lh
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Pi-Hub ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/pi-hub-*.tar.gz
+            dist/pi-hub-*.zip
+            dist/pc-server-*
+            dist/pi-agent-*
+            dist/install-agent.sh
+            dist/SHA256SUMS.txt
