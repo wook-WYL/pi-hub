@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi-Hub · 嵌入式设备直连与配网</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">π</div>
+    <div>
+      <h1>Pi-Hub</h1>
+      <p>树莓派 / 嵌入式设备直连、配网与 SSH</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="versionLabel" class="muted"></span>
+    <button id="themeBtn" class="btn ghost" type="button" title="切换深浅色">🌓 主题</button>
+  </div>
+</header>
+
+<main class="container">
+  <div id="privilegeBanner" class="banner hidden" role="alert"></div>
+
+  <section class="card" aria-labelledby="shareTitle">
+    <div class="card-head">
+      <h2 id="shareTitle">网络共享</h2>
+      <span id="shareBadge" class="badge off">未开启</span>
+    </div>
+    <p class="muted">把 PC 的上行网络（通常是 Wi-Fi）共享给网线直连的设备。开启前会探测下行网卡上是否已有路由器 DHCP，避免干扰现有局域网。</p>
+    <div class="form-grid">
+      <label>上行网卡（有外网）
+        <select id="uplinkSel"></select>
+      </label>
+      <label>下行网卡（接设备）
+        <select id="downlinkSel"></select>
+      </label>
+    </div>
+    <div class="row wrap">
+      <button id="enableBtn" class="btn primary" type="button">开启共享</button>
+      <button id="disableBtn" class="btn" type="button">关闭共享</button>
+      <button id="refreshIfaceBtn" class="btn ghost" type="button">刷新网卡</button>
+      <label class="check"><input type="checkbox" id="autoShareChk"> 插线自动开启共享</label>
+      <span id="shareModeLabel" class="muted"></span>
+    </div>
+    <p id="shareMessage" class="muted"></p>
+  </section>
+
+  <section class="card" aria-labelledby="devicesTitle">
+    <div class="card-head">
+      <h2 id="devicesTitle">已发现设备 <span id="deviceCount" class="muted"></span></h2>
+      <span class="row" style="margin:0">
+        <button id="installGuideBtn" class="btn ghost" type="button">Agent 安装指引</button>
+        <button id="refreshDevicesBtn" class="btn ghost" type="button">刷新</button>
+      </span>
+    </div>
+    <div id="devicesEmpty" class="empty">
+      <p><strong>还没有发现设备。</strong></p>
+      <p class="muted">1. 用网线把设备接到所选下行网卡并开启共享；<br>
+      2. 设备上安装并运行 pi-agent（见 README 的一键安装脚本），它会每 3 秒广播心跳；<br>
+      3. 即使没装 agent，只要设备从 Pi-Hub 拿到 DHCP 地址，也会出现在这里（可 SSH，配网需要 agent）。</p>
+    </div>
+    <div id="devicesGrid" class="devices"></div>
+  </section>
+
+  <footer class="muted small">
+    Pi-Hub 仅在本机运行（127.0.0.1）。SSH 密码/私钥与 Wi-Fi 密码不会保存到浏览器或磁盘。
+  </footer>
+</main>
+
+<!-- Wi-Fi provisioning modal -->
+<div id="wifiModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="wifiTitle">
+  <div class="modal-box">
+    <div class="card-head">
+      <h2 id="wifiTitle">Wi-Fi 配网</h2>
+      <button class="btn ghost" type="button" data-close="wifiModal">✕</button>
+    </div>
+    <p class="muted" id="wifiDeviceInfo"></p>
+    <div class="row">
+      <button id="wifiScanBtn" class="btn" type="button">扫描 Wi-Fi</button>
+      <span id="wifiScanState" class="muted"></span>
+    </div>
+    <ul id="wifiList" class="wifi-list"></ul>
+    <div class="form-grid">
+      <label>SSID
+        <input id="wifiSsid" type="text" autocomplete="off" placeholder="选择上方网络或手动输入">
+      </label>
+      <label>密码（开放网络留空）
+        <input id="wifiPassword" type="password" autocomplete="new-password" placeholder="Wi-Fi 密码">
+      </label>
+      <label>Agent Token（设备设置了 token 时填写）
+        <input id="wifiToken" type="password" autocomplete="off" placeholder="可选，不保存">
+      </label>
+    </div>
+    <div class="row">
+      <button id="wifiConnectBtn" class="btn primary" type="button">连接</button>
+      <span id="wifiMsg" class="muted"></span>
+    </div>
+    <h3>已保存网络</h3>
+    <ul id="wifiSavedList" class="wifi-list"></ul>
+  </div>
+</div>
+
+<!-- SSH terminal modal -->
+<div id="sshModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sshTitle">
+  <div class="modal-box wide">
+    <div class="card-head">
+      <h2 id="sshTitle">SSH 终端</h2>
+      <button class="btn ghost" type="button" data-close="sshModal">✕</button>
+    </div>
+    <div class="form-grid ssh-form">
+      <label>主机 <input id="sshHost" type="text" autocomplete="off" placeholder="192.168.137.42"></label>
+      <label>端口 <input id="sshPort" type="number" value="22" min="1" max="65535"></label>
+      <label>用户名 <input id="sshUser" type="text" autocomplete="off" placeholder="pi"></label>
+      <label>认证方式
+        <select id="sshAuthType">
+          <option value="password">密码</option>
+          <option value="key">私钥</option>
+        </select>
+      </label>
+      <label id="sshPasswordWrap">密码
+        <input id="sshPassword" type="password" autocomplete="current-password">
+      </label>
+      <label id="sshKeyWrap" class="hidden">私钥（PEM，不落盘）
+        <textarea id="sshKey" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+      </label>
+      <label id="sshPassphraseWrap" class="hidden">私钥口令（可选）
+        <input id="sshPassphrase" type="password" autocomplete="off">
+      </label>
+      <label>Host Key 策略
+        <select id="sshPolicy">
+          <option value="tofu">TOFU（首次信任并固定指纹，推荐）</option>
+          <option value="strict">Strict（known_hosts 校验）</option>
+          <option value="insecure">Insecure（不校验，不安全）</option>
+        </select>
+      </label>
+    </div>
+    <p id="sshPolicyWarn" class="banner warn hidden">⚠️ Insecure 模式不校验服务器身份，可能连到伪造设备。仅在隔离的直连网线环境下临时使用。</p>
+    <div class="row wrap">
+      <button id="sshConnectBtn" class="btn primary" type="button">连接</button>
+      <button id="sshDisconnectBtn" class="btn" type="button" disabled>断开</button>
+      <span id="sshStatus" class="muted"></span>
+    </div>
+    <p id="sshFingerprint" class="muted small mono"></p>
+    <div id="sshTabs" class="ssh-tabs"></div>
+    <div id="terminal" class="terminal"></div>
+  </div>
+</div>
+
+<!-- Agent install guide modal -->
+<div id="installModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="installTitle">
+  <div class="modal-box">
+    <div class="card-head">
+      <h2 id="installTitle">在设备上安装 pi-agent</h2>
+      <button class="btn ghost" type="button" data-close="installModal">✕</button>
+    </div>
+    <p class="muted">装好 agent 后，设备会被自动发现（心跳），并可在这里直接 Wi-Fi 配网。
+    把发布包里的 <span class="mono">pi-agent-linux-arm64</span>（64 位系统）或
+    <span class="mono">pi-agent-linux-armv7</span>（32 位）与
+    <span class="mono">install-agent.sh</span> 拷到设备同一目录，然后执行：</p>
+    <pre id="installCmd" class="code">scp pi-agent-linux-arm64 install-agent.sh pi@&lt;设备IP&gt;:~
+ssh pi@&lt;设备IP&gt;
+chmod +x install-agent.sh
+sudo ./install-agent.sh
+# 可选：给 agent API 加 token
+# sudo ./install-agent.sh --token '换成你的随机字符串'</pre>
+    <div class="row">
+      <button id="copyInstallBtn" class="btn" type="button">复制命令</button>
+      <span class="muted small">脚本会安装到 /usr/local/bin 并注册 systemd 开机自启，可重复运行升级。</span>
+    </div>
+  </div>
+</div>
+
+<!-- Generic confirm modal (e.g. RouterDetected force) -->
+<div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <h2 id="confirmTitle">确认</h2>
+    <p id="confirmText"></p>
+    <div class="row">
+      <button id="confirmYesBtn" class="btn danger" type="button">仍然强制开启</button>
+      <button id="confirmNoBtn" class="btn" type="button">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script src="vendor/xterm.js"></script>
+<script src="vendor/xterm-addon-fit.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

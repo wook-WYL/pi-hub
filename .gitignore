@@ -1,0 +1,7 @@
+/dist/
+*.exe
+pc-server
+pi-agent
+*.test
+coverage.out
+.DS_Store
