@@ -147,7 +147,7 @@ func serveTestSSHConn(nConn net.Conn, config *ssh.ServerConfig) {
 	}
 }
 
-func readWSFileResult(t *testing.T, ws *websocket.Conn, id string) map[string]any {
+func readWSFileResult(t *testing.T, ws *websocket.Conn, id string, terminal *bytes.Buffer) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
 	for {
@@ -158,6 +158,12 @@ func readWSFileResult(t *testing.T, ws *websocket.Conn, id string) map[string]an
 		mt, data, err := ws.ReadMessage()
 		if err != nil {
 			t.Fatalf("read file response: %v", err)
+		}
+		if mt == websocket.BinaryMessage {
+			if terminal != nil {
+				_, _ = terminal.Write(data)
+			}
+			continue
 		}
 		if mt != websocket.TextMessage {
 			continue
@@ -230,13 +236,14 @@ func TestWebSocketSSHFileListAndRead(t *testing.T) {
 	}
 
 	// File listing and terminal input coexist on the same WebSocket.
+	var terminalEcho bytes.Buffer
 	if err := ws.WriteMessage(websocket.BinaryMessage, []byte("pihub-terminal-echo\n")); err != nil {
 		t.Fatal(err)
 	}
 	if err := ws.WriteJSON(map[string]any{"type": "file.list", "id": "list1", "path": root}); err != nil {
 		t.Fatal(err)
 	}
-	msg := readWSFileResult(t, ws, "list1")
+	msg := readWSFileResult(t, ws, "list1", &terminalEcho)
 	if msg["type"] != "file.list.result" || msg["path"] != root {
 		t.Fatalf("list result: %v", msg)
 	}
@@ -265,7 +272,7 @@ func TestWebSocketSSHFileListAndRead(t *testing.T) {
 	if err := ws.WriteJSON(map[string]any{"type": "file.read", "id": "read1", "path": filepath.Join(root, "hello.txt")}); err != nil {
 		t.Fatal(err)
 	}
-	msg = readWSFileResult(t, ws, "read1")
+	msg = readWSFileResult(t, ws, "read1", &terminalEcho)
 	if msg["type"] != "file.read.result" || msg["content"] != "hello 树莓派\n" {
 		t.Fatalf("read result: %v", msg)
 	}
@@ -280,23 +287,26 @@ func TestWebSocketSSHFileListAndRead(t *testing.T) {
 		if err := ws.WriteJSON(map[string]any{"type": tc.typ, "id": tc.id, "path": tc.path}); err != nil {
 			t.Fatal(err)
 		}
-		msg := readWSFileResult(t, ws, tc.id)
+		msg := readWSFileResult(t, ws, tc.id, &terminalEcho)
 		if msg["type"] != "file.error" || msg["code"] != tc.code {
 			t.Fatalf("%s: got %v, want code %s", tc.id, msg, tc.code)
 		}
 	}
 
-	// Drain until the terminal echo arrives to prove file I/O did not
-	// disturb the binary terminal stream.
-	_ = ws.SetReadDeadline(time.Now().Add(6 * time.Second))
-	gotEcho := false
-	for !gotEcho {
+	// The terminal echo may arrive interleaved with file responses; it was
+	// buffered by readWSFileResult. Wait for it if it is still in flight.
+	echoDeadline := time.Now().Add(6 * time.Second)
+	for !strings.Contains(terminalEcho.String(), "pihub-terminal-echo") {
+		if time.Now().After(echoDeadline) {
+			t.Fatal("terminal echo missing after SFTP ops")
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
 		mt, data, err := ws.ReadMessage()
 		if err != nil {
 			t.Fatalf("terminal echo missing after SFTP ops: %v", err)
 		}
-		if mt == websocket.BinaryMessage && strings.Contains(string(data), "pihub-terminal-echo") {
-			gotEcho = true
+		if mt == websocket.BinaryMessage {
+			_, _ = terminalEcho.Write(data)
 		}
 	}
 }

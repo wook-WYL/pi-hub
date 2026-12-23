@@ -11,7 +11,8 @@
   `6.18.65+rpt-rpi-2712` aarch64，用户 `wook`，有线地址 `192.168.137.10`，
   无线地址 `172.20.10.6`。
 - 最终 Windows 二进制 `pc-server-windows-amd64.exe` SHA256：
-  `340ff58f9540d635d5ac22ab27b087f8244b298c37a24bb55183337edea102c5`。
+  `7d237dce5b53a0675dba3a7d7d0767024efec8434451980cebb5434eba22b2a9`
+  （修复只读未知 `file.*` 消息处理后重新构建并部署）。
 - Pi 上 `/usr/local/bin/pi-agent` SHA256：
   `4d1787c3e0c8babea6fea453a1ade408c2af29747925ca74b9ebd0016fd31e30`。
 
@@ -94,6 +95,8 @@ TOFU 指纹 `SHA256:AXjXZEY0i8hOLayg1Jg1kA2oYUwAGHbKv8MZrBE0iq4`）：
   开关（2→3 项）、只读预览内容以 `textContent` 渲染
   （测试内容 `<script>alert(1)</script>` 未被执行）；指令按钮在未连接
   时禁用。
+- 未知的 `file.*` 类型（例如测试用 `file.write`）统一返回
+  `file.error code=bad_request`，不会静默、不会执行任何写入。
 
 ## 本轮发现并修复的共享回归
 

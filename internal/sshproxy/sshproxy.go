@@ -392,6 +392,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				go func() {
 					sendJSON(sftpSess.Handle(reqType, reqID, reqPath))
 				}()
+			default:
+				// Unknown file.* operations are answered with a
+				// read-only bad_request error instead of silence.
+				// sftpSession.Handle only implements list/read.
+				if strings.HasPrefix(ctrl.Type, "file.") {
+					reqType, reqID, reqPath := ctrl.Type, ctrl.ID, ctrl.Path
+					go func() {
+						sendJSON(sftpSess.Handle(reqType, reqID, reqPath))
+					}()
+				}
 			}
 		}
 	}
