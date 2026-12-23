@@ -135,7 +135,7 @@ func TestProbeDiscoverAndOfferParsing(t *testing.T) {
 }
 
 func TestVirtualAndWirelessClassification(t *testing.T) {
-	for _, name := range []string{"docker0", "veth1234", "Loopback Pseudo-Interface 1", "vEthernet (WSL)", "tailscale0"} {
+	for _, name := range []string{"docker0", "veth1234", "Loopback Pseudo-Interface 1", "vEthernet (WSL)", "tailscale0", "本地连接* 9", "Microsoft Wi-Fi Direct Virtual Adapter"} {
 		if !IsVirtualName(name) {
 			t.Errorf("%q should be virtual", name)
 		}

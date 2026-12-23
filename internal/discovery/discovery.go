@@ -44,6 +44,34 @@ func normalizeMAC(mac string) string {
 	return strings.ToLower(strings.TrimSpace(mac))
 }
 
+// usableNeighborAddr rejects addresses that can never identify a
+// directly reachable device. Windows neighbor tables include the
+// limited broadcast address, multicast group mappings (224.0.0.0/4)
+// and the local host itself.
+func usableNeighborAddr(ipText string) bool {
+	ip := net.ParseIP(ipText).To4()
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Equal(net.IPv4bcast) {
+		return false
+	}
+	return true
+}
+
+// unicastMAC reports whether mac is a real unicast Ethernet address.
+// The multicast bit (LSB of the first octet) rejects 01:00:5e:...
+// multicast mappings and ff:ff:ff:ff:ff:ff broadcast entries.
+func unicastMAC(mac string) bool {
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 || hw[0]&1 != 0 {
+		return false
+	}
+	for _, b := range hw {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // IngestHeartbeat records one heartbeat. sourceIP is the UDP source
 // address: it is the address that demonstrably reaches the device,
 // so it corrects/fills eth_ip when the agent's self-report is empty
@@ -70,10 +98,16 @@ func (s *Store) IngestHeartbeat(hb model.Heartbeat, sourceIP string) {
 	defer s.mu.Unlock()
 	d, ok := s.devices[hb.DeviceID]
 	if !ok {
-		// A DHCP-only placeholder for the same MAC gets upgraded.
+		// A DHCP/ARP/active-probe placeholder for the same MAC gets
+		// upgraded to the real agent ID. Do not require !HasAgent here:
+		// the active HTTP probe may already have marked the placeholder
+		// as an agent before the first UDP heartbeat arrives. Keeping
+		// both would show duplicate cards for the same physical device.
 		for id, existing := range s.devices {
-			if !existing.HasAgent && hb.EthMAC != "" &&
-				normalizeMAC(existing.EthMAC) == normalizeMAC(hb.EthMAC) {
+			sameMAC := hb.EthMAC != "" && existing.EthMAC != "" &&
+				normalizeMAC(existing.EthMAC) == normalizeMAC(hb.EthMAC)
+			sameIP := hb.EthIP != "" && existing.EthIP == hb.EthIP
+			if sameMAC || sameIP {
 				delete(s.devices, id)
 				d = existing
 				d.DeviceID = hb.DeviceID
@@ -302,6 +336,9 @@ func (s *Store) MergeARP(entries []ARPEntry) {
 	for _, e := range entries {
 		mac := normalizeMAC(e.MAC)
 		if e.IP == "" || mac == "" || mac == "00:00:00:00:00:00" {
+			continue
+		}
+		if !usableNeighborAddr(e.IP) || !unicastMAC(mac) {
 			continue
 		}
 		if strings.EqualFold(e.State, "incomplete") || strings.EqualFold(e.State, "failed") {

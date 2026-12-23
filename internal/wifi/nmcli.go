@@ -265,17 +265,46 @@ func (c *Client) Current(ctx context.Context) (ssid, ip, iface string) {
 		}
 		if f[1] == "wifi" && strings.HasPrefix(f[2], "connected") {
 			iface = f[0]
-			ssid = f[3]
+			ssid = f[3] // connection/profile name, often not the real SSID
 			break
 		}
 	}
 	if iface == "" {
 		return "", "", ""
 	}
+	// Netplan and users often give Wi-Fi profiles a name that differs
+	// from the SSID (e.g. "netplan-wlan0-WHUT-ISP" vs "WHUT-ISP"). The
+	// active scan row is the reliable source for the SSID shown in the
+	// UI and heartbeat; fall back to the profile name if it is missing.
+	if out2, err2 := c.run(ctx, 10*time.Second, "-t", "-f", "IN-USE,SSID,DEVICE", "device", "wifi", "list", "--rescan", "no"); err2 == nil {
+		if active := ParseActiveSSID(out2, iface); active != "" {
+			ssid = active
+		}
+	}
 	if addrs, err := interfaceIPv4(iface); err == nil && len(addrs) > 0 {
 		ip = addrs[0]
 	}
 	return ssid, ip, iface
+}
+
+// ParseActiveSSID extracts the real SSID of the active Wi-Fi link from
+// `nmcli -t -f IN-USE,SSID,DEVICE device wifi list`. Multiple BSSIDs
+// for one SSID are common; only the in-use row matches.
+func ParseActiveSSID(out, iface string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := SplitTerse(strings.TrimRight(line, "\r"))
+		if len(f) < 3 || f[1] == "" {
+			continue
+		}
+		active := strings.TrimSpace(f[0])
+		if active != "*" && !strings.EqualFold(active, "yes") {
+			continue
+		}
+		if iface == "" || strings.TrimSpace(f[2]) == iface {
+			return f[1]
+		}
+	}
+	return ""
 }
 
 func interfaceIPv4(name string) ([]string, error) {

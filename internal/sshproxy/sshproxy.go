@@ -49,7 +49,10 @@ type Handler struct {
 	KnownHostsPath string // may be empty
 	DefaultPolicy  string // tofu | strict | insecure
 	DialTimeout    time.Duration
-	upgrader       websocket.Upgrader
+	// Dialer optionally overrides TCP dialing (the PC server binds
+	// direct-link SSH connections to its downlink address).
+	Dialer   func(network, addr string, timeout time.Duration) (net.Conn, error)
+	upgrader websocket.Upgrader
 }
 
 // NewHandler builds a handler with same-origin checking.
@@ -61,6 +64,7 @@ func NewHandler(knownHostsPath, defaultPolicy string) *Handler {
 		KnownHostsPath: knownHostsPath,
 		DefaultPolicy:  defaultPolicy,
 		DialTimeout:    10 * time.Second,
+		Dialer:         net.DialTimeout,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -219,16 +223,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		timeout = 10 * time.Second
 	}
 	addr := net.JoinHostPort(req.Host, strconv.Itoa(req.Port))
-	client, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+	dialer := h.Dialer
+	if dialer == nil {
+		dialer = net.DialTimeout
+	}
+	conn, err := dialer("tcp", addr, timeout)
+	if err != nil {
+		fail("SSH 连接 %s 失败: %v", addr, err)
+		return
+	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
 		User:            req.User,
 		Auth:            auth,
 		HostKeyCallback: hostKeyCallback,
 		Timeout:         timeout,
 	})
 	if err != nil {
+		_ = conn.Close()
 		fail("SSH 连接 %s 失败: %v", addr, err)
 		return
 	}
+	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
 
 	session, err := client.NewSession()

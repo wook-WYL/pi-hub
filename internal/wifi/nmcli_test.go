@@ -41,3 +41,19 @@ func TestParseSavedFiltersWifi(t *testing.T) {
 		t.Fatalf("%+v", list)
 	}
 }
+
+func TestParseActiveSSID(t *testing.T) {
+	out := ":WHUT-ISP:wlan0\n" +
+		"*:WHUT-ISP:wlan0\n" +
+		"*:My\\:SSID:wlan1\n" +
+		"yes:Office:wlan0\n"
+	if got := ParseActiveSSID(out, "wlan0"); got != "WHUT-ISP" {
+		t.Fatalf("active ssid = %q, want WHUT-ISP", got)
+	}
+	if got := ParseActiveSSID(out, "wlan1"); got != "My:SSID" {
+		t.Fatalf("escaped mobile ssid = %q", got)
+	}
+	if got := ParseActiveSSID(out, "wlan9"); got != "" {
+		t.Fatalf("unconnected iface got %q", got)
+	}
+}

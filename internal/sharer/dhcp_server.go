@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sort"
 	"strings"
@@ -30,6 +31,10 @@ const (
 	dhcpRelease  = 7
 	dhcpInform   = 8
 )
+
+// dhcpOOBLen bounds the socket control-message buffer used on Windows
+// for IP_PKTINFO; other platforms simply ignore the buffer.
+const dhcpOOBLen = 128
 
 // packet is a parsed DHCPv4/BOOTP packet (the subset we need).
 type packet struct {
@@ -180,13 +185,16 @@ type ServerConfig struct {
 	PoolEnd       net.IP   // e.g. 192.168.137.100
 	SubnetMask    net.IP   // default 255.255.255.0
 	Gateway       net.IP   // default ServerIP
-	DNS           []net.IP // default [ServerIP, 8.8.8.8] — see DefaultWindowsConfig
+	DNS           []net.IP // default [ServerIP]; Windows fills this from the uplink DNS
 	LeaseDuration time.Duration
 	Interface     string
 }
 
 // DefaultWindowsConfig returns the NetNat-mode defaults:
-// gateway 192.168.137.1/24, pool .10-.100.
+// gateway 192.168.137.1/24, pool .10-.100. DNS intentionally does NOT
+// use the gateway: NetNat is not a DNS proxy, so advertising
+// 192.168.137.1 makes resolvers wait for a dead DNS endpoint first.
+// enableNetNat overrides DNS with the uplink adapter's resolvers.
 func DefaultWindowsConfig(iface string) ServerConfig {
 	gw := net.IPv4(192, 168, 137, 1)
 	return ServerConfig{
@@ -195,7 +203,7 @@ func DefaultWindowsConfig(iface string) ServerConfig {
 		PoolEnd:       net.IPv4(192, 168, 137, 100),
 		SubnetMask:    net.IPv4(255, 255, 255, 0),
 		Gateway:       gw,
-		DNS:           []net.IP{gw, net.IPv4(223, 5, 5, 5)},
+		DNS:           []net.IP{net.IPv4(223, 5, 5, 5), net.IPv4(114, 114, 114, 114)},
 		LeaseDuration: 12 * time.Hour,
 		Interface:     iface,
 	}
@@ -215,10 +223,15 @@ type DHCPServer struct {
 
 	mu     sync.Mutex
 	leases map[string]*dhcpLease // by MAC
-	conn   net.PacketConn
+	conn   *net.UDPConn
 	done   chan struct{}
 	closed bool
 	now    func() time.Time
+
+	// ifIndex is non-zero on Windows when the socket is pinned to the
+	// downlink adapter with IP_PKTINFO. All replies then explicitly
+	// leave through that adapter (see dhcp_socket_windows.go).
+	ifIndex int
 }
 
 // NewDHCPServer validates cfg and returns a server (not yet listening).
@@ -370,35 +383,59 @@ func (s *DHCPServer) handle(req *packet) []byte {
 	return nil
 }
 
-// Start binds UDP/67 on the server IP (or ListenAddr) and serves in
-// the background.
+// Start binds UDP/67 on the server IP (or ListenAddr), pins replies to
+// cfg.Interface on Windows, and serves in the background.
 func (s *DHCPServer) Start() error {
 	addr := s.cfg.ListenAddr
 	if addr == "" {
 		addr = "0.0.0.0:67" // wildcard: broadcast Discovers are not delivered to sockets bound to a specific IP (notably on Windows)
 	}
-	conn, err := net.ListenPacket("udp4", addr)
+	udpAddr, err := net.ResolveUDPAddr("udp4", addr)
+	if err != nil {
+		return fmt.Errorf("dhcp server address %s: %w", addr, err)
+	}
+	conn, err := net.ListenUDP("udp4", udpAddr)
 	if err != nil {
 		return fmt.Errorf("dhcp server listen %s: %w (is another DHCP server or ICS already running? is Pi-Hub running as administrator?)", addr, err)
 	}
-	if uc, ok := conn.(*net.UDPConn); ok {
-		_ = setBroadcast(uc) // best effort; replies are broadcast
+	_ = setBroadcast(conn) // best effort; replies are broadcast
+	ifIndex := 0
+	if s.cfg.Interface != "" {
+		ifIndex, err = enableInterfaceControl(conn, s.cfg.Interface)
+		if err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("dhcp server bind to downlink %q: %w", s.cfg.Interface, err)
+		}
 	}
 	s.mu.Lock()
 	s.conn = conn
+	s.ifIndex = ifIndex
 	s.mu.Unlock()
-	go s.serve(conn)
+	log.Printf("dhcp: listening on %s (ifIndex=%d)", conn.LocalAddr(), ifIndex)
+	go s.serve(conn, ifIndex)
 	return nil
 }
 
-func (s *DHCPServer) serve(conn net.PacketConn) {
+func (s *DHCPServer) serve(conn *net.UDPConn, ifIndex int) {
 	buf := make([]byte, 1500)
+	oob := make([]byte, dhcpOOBLen)
 	for {
-		n, src, err := conn.ReadFrom(buf)
+		var n, recvIf int
+		var src *net.UDPAddr
+		var err error
+		if ifIndex > 0 {
+			n, recvIf, src, err = readDHCPDatagram(conn, buf, oob)
+			if err == nil && recvIf != ifIndex {
+				continue // DHCP from another adapter (e.g. Wi-Fi) is not for this pool
+			}
+		} else {
+			n, src, err = conn.ReadFromUDP(buf)
+		}
 		if err != nil {
 			select {
 			case <-s.done:
 			default:
+				log.Printf("dhcp: read on ifIndex=%d: %v", ifIndex, err)
 			}
 			return
 		}
@@ -415,11 +452,48 @@ func (s *DHCPServer) serve(conn net.PacketConn) {
 		dst := &net.UDPAddr{IP: net.IPv4bcast, Port: 68}
 		if req.flags&0x8000 == 0 && req.ciaddr != nil && !req.ciaddr.IsUnspecified() {
 			dst = &net.UDPAddr{IP: req.ciaddr, Port: 68}
-		} else if udpSrc, ok := src.(*net.UDPAddr); ok && udpSrc.Port != 68 && udpSrc.Port != 67 {
+		} else if src != nil && src.Port != 68 && src.Port != 67 {
 			// Non-standard source port (tests / relay): reply there.
-			dst = udpSrc
+			dst = src
 		}
-		_, _ = conn.WriteTo(reply, dst)
+		err = writeDHCPDatagram(conn, reply, dst, ifIndex, s.cfg.ServerIP)
+		// The first reply after a cable bounce can race the static
+		// gateway address transitioning Tentative -> Preferred; Windows
+		// then rejects IP_PKTINFO with WSAEADDRNOTAVAIL for a moment.
+		// Retry briefly before dropping the offer (the client would
+		// otherwise have to wait for its DHCP retransmit timer).
+		for attempt := 0; err != nil && attempt < 2; attempt++ {
+			time.Sleep(600 * time.Millisecond)
+			err = writeDHCPDatagram(conn, reply, dst, ifIndex, s.cfg.ServerIP)
+		}
+		if err != nil {
+			log.Printf("dhcp: send reply to %s (%s): %v", dst, req.chaddr.String(), err)
+			continue
+		}
+		log.Printf("dhcp: %s %s -> %s (xid=%08x if=%d)", req.chaddr.String(), req.msgTypeName(), dst, req.xid, recvIf)
+	}
+}
+
+func (p *packet) msgTypeName() string {
+	switch p.msgType() {
+	case dhcpDiscover:
+		return "DISCOVER"
+	case dhcpOffer:
+		return "OFFER"
+	case dhcpRequest:
+		return "REQUEST"
+	case dhcpDecline:
+		return "DECLINE"
+	case dhcpAck:
+		return "ACK"
+	case dhcpNak:
+		return "NAK"
+	case dhcpRelease:
+		return "RELEASE"
+	case dhcpInform:
+		return "INFORM"
+	default:
+		return fmt.Sprintf("type-%d", p.msgType())
 	}
 }
 

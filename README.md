@@ -116,14 +116,20 @@ sudo systemctl daemon-reload
 - **NetNat 模式**：给下行网卡配静态 IP `192.168.137.1/24`，通过 PowerShell
   检查/创建 `New-NetNat -Name "PiHubNat" -InternalIPInterfaceAddressPrefix "192.168.137.0/24"`，
   并在该接口启动 Pi-Hub 内置的轻量 DHCP 服务器（地址池 `192.168.137.10`–`192.168.137.100`，
-  下发网关与 DNS）。NetNat 本身不带 DHCP，所以需要内置服务器。
+  下发网关与 DNS）。NetNat 本身不带 DHCP，所以需要内置服务器。Windows 上
+  DHCP 与外部 DHCP 探测通过 `IP_PKTINFO` 显式绑定选定的下行网卡，避免多宿主
+  机器的默认路由把 DHCP 流量送到 Wi-Fi；DHCP 改为下发上行网卡真实的 DNS
+  服务器（不把 NetNat 网关 `192.168.137.1` 当 DNS，NetNat 并不代理 DNS）。
 - **ICS 模式**（`--share-mode=ics`）：调用 Windows 经典的 Internet Connection
   Sharing（COM `HNetCfg.HNetShare`），上行设为 public、下行设为 private；
   启用前会先把所有连接的共享关掉做一次强制重置，应对 ICS「假死」。
   ICS 自带 DHCP（同样是 `192.168.137.x`），此时 Pi-Hub 不启动自己的 DHCP；
-  缺点是 Windows 不暴露 ICS 的租约表，设备发现完全靠 agent 心跳。
+  缺点是 Windows 不暴露 ICS 的租约表，设备发现依赖 agent 心跳、ARP 和主动 HTTP 探测。
 - 两种模式都**需要管理员权限**；未提权时页面顶部和 API 都会明确提示，
   不会静默失败。
+- Pi-Hub 发起的 agent 探测、配网代理和网页 SSH 会绑定下行网卡的本地 IPv4
+  地址，避免 Windows 在多网卡下把直连网段流量误送给 Wi-Fi 默认路由。设备
+  列表只合并已配置下行接口上的单播 ARP 邻居项。
 - 关闭共享时的清理：停止内置 DHCP；删除名为 `PiHubNat` 且网段为
   `192.168.137.0/24` 的 NetNat；静态 IP `192.168.137.1` **只删除本进程
   自己添加的那一个**，避免误删你手动配的地址。注意：如果你开启共享后
@@ -242,8 +248,13 @@ ARP/邻居表扫描（Linux 读 `/proc/net/arp`；Windows 用 PowerShell
 - **Linux 开启共享报 nmcli 权限/超时**：用 sudo 运行，或配置 polkit；
   确认 NetworkManager 正在运行（`systemctl status NetworkManager`）。
 - **设备不出现在列表**：确认共享已开启且设备拿到 IP；设备上
-  `systemctl status pi-agent`、`journalctl -u pi-agent -f`；
-  PC 防火墙是否拦截 UDP 45678 入站（Windows 首次运行会弹防火墙提示，需允许专用网络）。
+  `systemctl status pi-agent`、`journalctl -u pi-agent -f`。
+  Pi-Hub 会尝试创建 `PiHub-DHCP`（UDP 67）与 `PiHub-Discovery`（UDP 45678）
+  两条入站规则；若创建失败仍会继续开启共享，但入站 DHCP/心跳可能被过滤。
+  `New-NetFirewallRule` 报“终结点映射器中没有更多的终结点可用（1753）”时，
+  通常不是 Pi-Hub 权限问题，而是 Windows Defender Firewall 服务（`MpsSvc`）
+  未运行或服务注册损坏；用 `Get-Service MpsSvc`、`sc qc mpssvc` 检查。
+  修复前仍可通过主动 HTTP 扫描发现已拿到 IP 的设备，但 DHCP 需要放行 UDP 67。
 - **配网扫描/连接失败**：设备上手动试 `nmcli device wifi list`；
   无 nmcli 会返回 `nmcli_unavailable`；密码错误时 nmcli 报错会原样显示；
   连接成功但拿不到 IP 多半是路由器 DHCP 问题。
@@ -262,6 +273,11 @@ ARP/邻居表扫描（Linux 读 `/proc/net/arp`；Windows 用 PowerShell
 - 内置 DHCP 服务器租约只存内存，pc-server 重启后租约表清空
   （设备续租/重连后会重新出现）。
 - Wi-Fi 配网只支持 NetworkManager 管理的无线网卡；隐藏 SSID 需手动输入 SSID 连接。
+- Windows NetNat 当前只做 IPv4 NAT，不提供 IPv6 转发；从设备访问公网 IPv6
+  会失败（支持 Happy Eyeballs 的程序通常会自动回退 IPv4）。
+- 若 PC 和 Pi 所在 Wi-Fi 开启了客户端隔离（AP isolation，常见于校园网），
+  拔掉网线后 PC 仍无法直连 Pi 的无线 IP；Pi 自身可以通过无线正常上网。此时
+  请换用不隔离的网络或手机热点验证“拔线后网页访问”。
 
 ## 开发与构建
 
@@ -331,6 +347,11 @@ curl -LO https://github.com/wook-WYL/pi-hub/releases/latest/download/install-age
 chmod +x install-agent.sh
 sudo ./install-agent.sh
 ```
+
+## 真机验证
+
+Windows + Raspberry Pi 5 的 v0.1.5 测试过程、根因分析、已验证项与环境限制见
+[docs/REAL_DEVICE_TEST_v0.1.5.md](docs/REAL_DEVICE_TEST_v0.1.5.md)。
 
 ## License
 

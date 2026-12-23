@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/wook-WYL/pi-hub/internal/config"
+	"github.com/wook-WYL/pi-hub/internal/discovery"
 	"github.com/wook-WYL/pi-hub/internal/model"
+	"github.com/wook-WYL/pi-hub/internal/sharer"
 )
 
 func testServer(t *testing.T) *Server {
@@ -174,3 +178,127 @@ func TestAgentProxyByIP(t *testing.T) {
 		t.Fatalf("bearer not forwarded: %q", gotAuth)
 	}
 }
+
+type fakeSharer struct {
+	info         model.ShareInfo
+	enableCalls  int
+	disableCalls int
+}
+
+func (f *fakeSharer) ListInterfaces() ([]model.NetIface, error) { return nil, nil }
+func (f *fakeSharer) WatchLink(context.Context, string, func(bool)) {
+}
+func (f *fakeSharer) EnableShare(context.Context, string, string, bool) (model.ShareInfo, error) {
+	f.enableCalls++
+	f.info = model.ShareInfo{Active: true, Status: model.ShareStatusOn, Uplink: "wlan0", Downlink: "eth0"}
+	return f.info, nil
+}
+func (f *fakeSharer) DisableShare(context.Context, string) error {
+	f.disableCalls++
+	f.info = model.ShareInfo{Active: false, Status: model.ShareStatusOff, Downlink: "eth0"}
+	return nil
+}
+func (f *fakeSharer) GetLeases(string) ([]model.Lease, error) { return nil, nil }
+func (f *fakeSharer) Status() model.ShareInfo                 { return f.info }
+func (f *fakeSharer) Privilege() model.PrivilegeInfo {
+	return model.PrivilegeInfo{Platform: "windows", Elevated: true}
+}
+
+func TestLinkWatcherOnlyAutomatesWhenEnabled(t *testing.T) {
+	s := testServer(t)
+	fake := &fakeSharer{info: model.ShareInfo{Active: true, Status: model.ShareStatusOn, Uplink: "wlan0", Downlink: "eth0"}}
+	s.sharer = fake
+	if err := s.cfg.Update(config.Config{Uplink: "wlan0", Downlink: "eth0", AutoShare: false}); err != nil {
+		t.Fatal(err)
+	}
+	// Manual sharing must survive a cable/Pi reboot.
+	s.onLinkChange("eth0", false)
+	s.onLinkChange("eth0", true)
+	if fake.disableCalls != 0 || fake.enableCalls != 0 || !fake.Status().Active {
+		t.Fatalf("manual share changed on link event: %+v", fake)
+	}
+	// With auto-share on, unplug disables and replug re-enables.
+	if err := s.cfg.Patch(func(c *config.Config) { c.AutoShare = true }); err != nil {
+		t.Fatal(err)
+	}
+	s.onLinkChange("eth0", false)
+	if fake.disableCalls != 1 || fake.Status().Active {
+		t.Fatalf("auto-share did not disable on unplug: %+v", fake)
+	}
+	s.onLinkChange("eth0", true)
+	if fake.enableCalls != 1 || !fake.Status().Active {
+		t.Fatalf("auto-share did not re-enable on plug: %+v", fake)
+	}
+}
+
+func TestNeighborMergeIgnoresOtherAdapters(t *testing.T) {
+	s := testServer(t)
+	if err := s.cfg.Update(config.Config{Uplink: "WLAN", Downlink: "以太网"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mergeNeighborEntries([]discovery.ARPEntry{
+		{IP: "10.77.255.254", MAC: "00:00:5e:00:01:01", Interface: "WLAN", State: "reachable"},
+		{IP: "192.168.79.254", MAC: "00:50:56:e4:24:7d", Interface: "VMware Network Adapter VMnet1", State: "reachable"},
+		{IP: "192.168.137.210", MAC: "2c:cf:67:77:b5:4b", Interface: "以太网", State: "reachable"},
+		{IP: "224.0.0.251", MAC: "01:00:5e:00:00:fb", Interface: "以太网", State: "permanent"},
+	})
+	list := s.Discovery().List()
+	if len(list) != 1 || list[0].EthIP != "192.168.137.210" || list[0].EthMAC != "2c:cf:67:77:b5:4b" {
+		t.Fatalf("neighbor filtering: %+v", list)
+	}
+}
+
+func TestStatusErrorOnlyForFailedShare(t *testing.T) {
+	s := testServer(t)
+	fake := &fakeSharer{info: model.ShareInfo{Active: true, Status: model.ShareStatusOn, Message: "warning only"}}
+	s.sharer = fake
+	if got := s.statusPayload()["error"]; got != "" {
+		t.Fatalf("active share with warning populated error: %#v", got)
+	}
+	fake.info = model.ShareInfo{Active: false, Status: model.ShareStatusError, Message: "boom"}
+	if got := s.statusPayload()["error"]; got != "boom" {
+		t.Fatalf("failed share error = %#v", got)
+	}
+}
+
+func TestDirectLocalIPForConfiguredSubnet(t *testing.T) {
+	s := testServer(t)
+	// Use the loopback interface as a deterministic local subnet.
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Skip(err)
+	}
+	var name string
+	var subnet *net.IPNet
+	for _, ifc := range ifaces {
+		addrs, _ := ifc.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() && n.IP.To4().IsPrivate() {
+				name, subnet = ifc.Name, n
+				break
+			}
+		}
+		if name != "" {
+			break
+		}
+	}
+	if name == "" {
+		t.Skip("no private IPv4 interface available")
+	}
+	if err := s.cfg.Update(config.Config{Downlink: name}); err != nil {
+		t.Fatal(err)
+	}
+	target := append(net.IP(nil), subnet.IP.To4()...)
+	target[3] = 250 // a non-local address in that subnet
+	if target.Equal(subnet.IP.To4()) {
+		t.Skip("unexpected subnet address")
+	}
+	if got := s.directLocalIP(target); got == nil || !got.Equal(subnet.IP.To4()) {
+		t.Fatalf("directLocalIP(%s) = %v, want %v", target, got, subnet.IP)
+	}
+	if got := s.directLocalIP(net.IPv4(203, 0, 113, 5)); got != nil {
+		t.Fatalf("public target got local bind: %v", got)
+	}
+}
+
+var _ sharer.NetSharer = (*fakeSharer)(nil)

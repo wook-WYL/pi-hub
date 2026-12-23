@@ -5,6 +5,7 @@ package sharer
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -178,8 +179,24 @@ if ($existing -and $existing[0].PrefixLength -ne 24) {
   $existing = @()
 }
 if (-not $existing) {
-  New-NetIPAddress -InterfaceAlias $env:PIHUB_DOWNLINK -IPAddress '192.168.137.1' -PrefixLength 24 | Out-Null
-  Write-Output 'STATIC_ADDED'
+  try {
+    New-NetIPAddress -InterfaceAlias $env:PIHUB_DOWNLINK -IPAddress '192.168.137.1' -PrefixLength 24 -ErrorAction Stop | Out-Null
+    Write-Output 'STATIC_ADDED'
+  } catch {
+    # The ICS service (SharedAccess) can be auto-started by Windows at
+    # the same moment and claim 192.168.137.1 between our check and
+    # New-NetIPAddress. If the exact address now exists on the chosen
+    # downlink, that race is harmless: reuse it, and do not remove it
+    # on cleanup because this process did not create it.
+    Start-Sleep -Milliseconds 300
+    $raced = @(Get-NetIPAddress -InterfaceAlias $env:PIHUB_DOWNLINK -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+      Where-Object { $_.IPAddress -eq '192.168.137.1' -and $_.PrefixLength -eq 24 })
+    if ($raced.Count -gt 0) {
+      Write-Output 'STATIC_EXISTED_RACE'
+    } else {
+      throw
+    }
+  }
 } else {
   Write-Output 'STATIC_EXISTED'
 }
@@ -237,7 +254,11 @@ Write-Output 'FIREWALL_OK'
 	if s.dhcp != nil {
 		s.dhcp.Stop()
 	}
-	dhcp, err := NewDHCPServer(DefaultWindowsConfig(downlink))
+	dhcpCfg := DefaultWindowsConfig(downlink)
+	if dns := uplinkDNS(ctx, uplink); len(dns) > 0 {
+		dhcpCfg.DNS = dns
+	}
+	dhcp, err := NewDHCPServer(dhcpCfg)
 	if err != nil {
 		return s.fail(uplink, downlink, err)
 	}
@@ -255,6 +276,43 @@ Write-Output 'FIREWALL_OK'
 	}
 	s.setInfo(info)
 	return info, nil
+}
+
+// uplinkDNS reads the DNS servers actually configured on the uplink
+// adapter (usually learned from Wi-Fi DHCP). Handing these to the
+// downlink client avoids advertising the NetNat gateway as a resolver:
+// NetNat has no DNS proxy, so a query to 192.168.137.1 would hang until
+// the resolver fell through to the next server.
+func uplinkDNS(ctx context.Context, uplink string) []net.IP {
+	if uplink == "" {
+		return nil
+	}
+	script := `
+Get-DnsClientServerAddress -InterfaceAlias $env:PIHUB_UPLINK -AddressFamily IPv4 -ErrorAction Stop |
+  Select-Object -ExpandProperty ServerAddresses |
+  Where-Object { $_ -match '^(?:\d{1,3}\.){3}\d{1,3}$' -and $_ -notmatch '^(?:127\.|0\.)' } |
+  Select-Object -Unique -First 3 |
+  ForEach-Object { Write-Output $_ }
+`
+	out, err := runPS(ctx, script, map[string]string{"PIHUB_UPLINK": uplink})
+	if err != nil {
+		log.Printf("uplink DNS lookup failed, using fallback DNS: %v", err)
+		return nil
+	}
+	var dns []net.IP
+	seen := map[string]bool{}
+	for _, f := range strings.Fields(out) {
+		ip := net.ParseIP(strings.TrimSpace(f)).To4()
+		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || seen[ip.String()] {
+			continue
+		}
+		seen[ip.String()] = true
+		dns = append(dns, append(net.IP(nil), ip...))
+		if len(dns) >= 3 {
+			break
+		}
+	}
+	return dns
 }
 
 // enableICS uses the legacy Internet Connection Sharing COM API.

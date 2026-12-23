@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -35,7 +36,11 @@ func TestLoadMissingAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows has no POSIX permission bits: os.Chmod only toggles the
+	// read-only attribute and os.Stat reports synthetic 0666/0444 modes.
+	// The config still lives under the user's private AppData profile;
+	// enforce and test 0600 on POSIX platforms only.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("config perms = %v, want 0600", info.Mode().Perm())
 	}
 }

@@ -71,6 +71,9 @@ var virtualMarkers = []string{
 	"wireguard", "wg0", "tun", "tap", "ppp", "bridge", "br-", "bond",
 	"vlan", "dummy", "sit", "ip6tnl", "npcap", "bluetooth", "p2p",
 	"microsoft wi-fi direct", "local area connection*",
+	// Localized Windows names for the same Microsoft Wi-Fi Direct
+	// virtual adapters (e.g. Simplified Chinese "本地连接* 9").
+	"本地连接*", "本地连接 *",
 }
 
 // IsVirtualName reports whether an interface name looks like a

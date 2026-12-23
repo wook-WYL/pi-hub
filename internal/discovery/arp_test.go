@@ -73,6 +73,44 @@ func TestMergeARPAndHasAgent(t *testing.T) {
 	}
 }
 
+func TestMergeARPRejectsNonDeviceEntries(t *testing.T) {
+	s := NewStore()
+	s.MergeARP([]ARPEntry{
+		{IP: "224.0.0.251", MAC: "01:00:5e:00:00:fb", State: "permanent"},
+		{IP: "255.255.255.255", MAC: "ff:ff:ff:ff:ff:ff", State: "permanent"},
+		{IP: "192.168.137.255", MAC: "ff:ff:ff:ff:ff:ff", State: "permanent"},
+		{IP: "192.168.12.255", MAC: "ff:ff:ff:ff:ff:ff", State: "reachable"},
+		{IP: "192.168.137.42", MAC: "02:00:00:00:00:01", State: "incomplete"},
+	})
+	if list := s.List(); len(list) != 0 {
+		t.Fatalf("non-device ARP entries created cards: %+v", list)
+	}
+	s.MergeARP([]ARPEntry{{IP: "192.168.137.42", MAC: "dc:a6:32:00:00:01", State: "reachable"}})
+	if list := s.List(); len(list) != 1 || list[0].EthIP != "192.168.137.42" {
+		t.Fatalf("real unicast neighbor missing: %+v", list)
+	}
+}
+
+func TestHeartbeatDeduplicatesProbedPlaceholder(t *testing.T) {
+	s := NewStore()
+	// A lease/ARP placeholder is already promoted to HasAgent by the
+	// active HTTP probe before the first UDP heartbeat arrives.
+	s.MergeARP([]ARPEntry{{IP: "192.168.137.10", MAC: "2c:cf:67:77:b5:4b", State: "reachable"}})
+	s.MergeLeases([]model.Lease{{IP: "192.168.137.10", MAC: "2c:cf:67:77:b5:4b", Hostname: "wook"}})
+	s.UpsertProbedAgent("192.168.137.10", "wook", "Raspberry Pi 5", "2c:cf:67:77:b5:4b", 18080)
+	if list := s.List(); len(list) != 1 || !list[0].HasAgent {
+		t.Fatalf("placeholder setup: %+v", list)
+	}
+	s.IngestHeartbeat(model.Heartbeat{
+		DeviceID: "rpi-05de6f5c", Hostname: "wook", Model: "Raspberry Pi 5",
+		EthIP: "192.168.137.10", EthMAC: "2C:CF:67:77:B5:4B", AgentPort: 18080,
+	}, "192.168.137.10")
+	list := s.List()
+	if len(list) != 1 || list[0].DeviceID != "rpi-05de6f5c" || !list[0].Online {
+		t.Fatalf("heartbeat did not replace probed placeholder: %+v", list)
+	}
+}
+
 func TestHeartbeatOfflineAfter10s(t *testing.T) {
 	s := NewStore()
 	now := time.Now()

@@ -81,6 +81,9 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 		for _, a := range addrs {
 			if ipnet, ok := a.(*net.IPNet); ok {
 				if ip4 := ipnet.IP.To4(); ip4 != nil {
+					if ip4.IsLinkLocalUnicast() || ip4.IsLoopback() || ip4.IsUnspecified() {
+						continue // APIPA/loopback is not a usable DHCP source
+					}
 					bindIP = ip4.String()
 					break
 				}
@@ -88,6 +91,7 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 		}
 	}
 	var conn *net.UDPConn
+	sourceIP := net.IPv4zero
 	for _, addr := range []string{bindIP + ":68", "0.0.0.0:68", bindIP + ":0", "0.0.0.0:0"} {
 		udpAddr, err := net.ResolveUDPAddr("udp4", addr)
 		if err != nil {
@@ -96,6 +100,9 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 		c, err := net.ListenUDP("udp4", udpAddr)
 		if err == nil {
 			conn = c
+			if udpAddr.IP != nil && !udpAddr.IP.IsUnspecified() && !udpAddr.IP.IsLinkLocalUnicast() {
+				sourceIP = udpAddr.IP
+			}
 			break
 		}
 	}
@@ -104,9 +111,20 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 	}
 	defer conn.Close()
 	_ = setBroadcast(conn)
+	// On Windows, also make the probe leave through the selected
+	// interface and only accept offers that arrived on it. Without
+	// this a wildcard socket can send the Discover via Wi-Fi and pick
+	// up an offer from an unrelated router.
+	ifIndex, _ := enableInterfaceControl(conn, ifaceName)
+	sendDiscover := func() error {
+		if ifIndex > 0 {
+			return writeDHCPDatagram(conn, BuildDiscover(mac, xid), &net.UDPAddr{IP: net.IPv4bcast, Port: 67}, ifIndex, sourceIP)
+		}
+		_, err := conn.WriteToUDP(BuildDiscover(mac, xid), &net.UDPAddr{IP: net.IPv4bcast, Port: 67})
+		return err
+	}
 
-	dst := &net.UDPAddr{IP: net.IPv4bcast, Port: 67}
-	if _, err := conn.WriteToUDP(BuildDiscover(mac, xid), dst); err != nil {
+	if err := sendDiscover(); err != nil {
 		return ProbeResult{}, fmt.Errorf("probe: send discover on %s: %w", ifaceName, err)
 	}
 	// One retransmit halfway through improves reliability on a
@@ -115,13 +133,14 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 	retransmitAt := time.Now().Add(timeout / 2)
 	retransmitted := false
 	buf := make([]byte, 1500)
+	oob := make([]byte, dhcpOOBLen)
 	for {
 		now := time.Now()
 		if now.After(deadline) {
 			return ProbeResult{}, nil // silence = no router, good
 		}
 		if !retransmitted && now.After(retransmitAt) {
-			_, _ = conn.WriteToUDP(BuildDiscover(mac, xid), dst)
+			_ = sendDiscover()
 			retransmitted = true
 		}
 		readUntil := deadline
@@ -134,7 +153,14 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 			return ProbeResult{}, ctx.Err()
 		default:
 		}
-		n, src, err := conn.ReadFromUDP(buf)
+		var n, recvIf int
+		var src *net.UDPAddr
+		var err error
+		if ifIndex > 0 {
+			n, recvIf, src, err = readDHCPDatagram(conn, buf, oob)
+		} else {
+			n, src, err = conn.ReadFromUDP(buf)
+		}
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				return ProbeResult{}, nil
@@ -142,6 +168,9 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 			// ICMP port-unreachable etc. on some platforms: treat a
 			// read error after sending as "no offer seen".
 			return ProbeResult{}, nil
+		}
+		if ifIndex > 0 && recvIf != ifIndex {
+			continue
 		}
 		if res, ok := ParseOffer(buf[:n], xid); ok {
 			if res.OfferFrom == "" && src != nil {

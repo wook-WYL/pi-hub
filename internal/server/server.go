@@ -82,10 +82,120 @@ func New(opts Options, cfg *config.Store) *Server {
 		sharer:    sharer.New(opts.ShareMode),
 		discovery: discovery.NewStore(),
 		ssh:       sshproxy.NewHandler(opts.KnownHosts, opts.HostKeyPolicy),
-		client:    &http.Client{},
 	}
+	// Direct-link traffic must explicitly use the local address of the
+	// downlink subnet. On multi-homed Windows hosts (notably Windows 11
+	// builds with a default Wi-Fi route) the OS may otherwise send a
+	// packet for the 192.168.137.0/24 Ethernet subnet via the Wi-Fi
+	// default gateway, even though a correct on-link route is present.
+	// Binding the source to the downlink's IPv4 address keeps DHCP,
+	// discovery probes, agent HTTP and SSH on the cable.
+	s.client = &http.Client{Transport: &http.Transport{
+		Proxy:               nil,
+		DialContext:         s.dialContext,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	}}
+	s.discovery.DialTCP = s.dialTCP
+	s.ssh.Dialer = s.dialTCP
 	s.routes()
 	return s
+}
+
+// directLocalIP returns the local IPv4 address of the configured
+// downlink subnet when target belongs to it. It lets Pi-Hub explicitly
+// bind traffic that must use the direct cable instead of leaving the
+// choice to the OS routing table.
+func (s *Server) directLocalIP(target net.IP) net.IP {
+	target4 := target.To4()
+	if target4 == nil {
+		return nil
+	}
+	cfg := s.cfg.Get()
+	downlink := cfg.Downlink
+	if st := s.sharer.Status(); st.Active && st.Downlink != "" {
+		downlink = st.Downlink
+	}
+	if downlink == "" {
+		return nil
+	}
+	ifc, err := net.InterfaceByName(downlink)
+	if err != nil {
+		return nil
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		local := ipnet.IP.To4()
+		if local == nil || local.IsUnspecified() || local.IsLinkLocalUnicast() {
+			continue
+		}
+		if ipnet.Contains(target4) && !local.Equal(target4) {
+			return local
+		}
+	}
+	return nil
+}
+
+// mergeNeighborEntries limits ARP/neighbor sightings to the configured
+// downlink adapter. Get-NetNeighbor returns every adapter, including
+// the Wi-Fi upstream gateway and VMware host-only networks; merging all
+// of them produced bogus "unknown" device cards. If a fallback parser
+// cannot report an adapter name, the address must still belong to the
+// downlink's IPv4 subnet.
+func (s *Server) mergeNeighborEntries(entries []discovery.ARPEntry) {
+	cfg := s.cfg.Get()
+	downlink := cfg.Downlink
+	if st := s.sharer.Status(); st.Active && st.Downlink != "" {
+		downlink = st.Downlink
+	}
+	filtered := make([]discovery.ARPEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.Interface != "" {
+			if downlink == "" || !strings.EqualFold(e.Interface, downlink) {
+				continue
+			}
+		} else {
+			if downlink == "" || s.directLocalIP(net.ParseIP(e.IP)) == nil {
+				continue
+			}
+		}
+		filtered = append(filtered, e)
+	}
+	if len(filtered) > 0 {
+		s.discovery.MergeARP(filtered)
+	}
+}
+
+func (s *Server) dialTCP(network, addr string, timeout time.Duration) (net.Conn, error) {
+	d := &net.Dialer{Timeout: timeout}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if target := net.ParseIP(host); target != nil {
+			if local := s.directLocalIP(target); local != nil {
+				d.LocalAddr = &net.TCPAddr{IP: local}
+			}
+		}
+	}
+	return d.Dial(network, addr)
+}
+
+func (s *Server) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if target := net.ParseIP(host); target != nil {
+			if local := s.directLocalIP(target); local != nil {
+				d.LocalAddr = &net.TCPAddr{IP: local}
+			}
+		}
+	}
+	return d.DialContext(ctx, network, addr)
 }
 
 // Handler returns the root HTTP handler.
@@ -226,7 +336,7 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 				s.discovery.MergeLeases(leases)
 			}
 			if entries, err := discovery.ScanARP(ctx); err == nil && len(entries) > 0 {
-				s.discovery.MergeARP(entries)
+				s.mergeNeighborEntries(entries)
 			}
 		case <-probeTicker.C:
 			// Controlled ARP discovery on the sharing subnet only,
@@ -270,23 +380,31 @@ func (s *Server) restartLinkWatcher(ctx context.Context) {
 
 	downlink := cfg.Downlink
 	go s.sharer.WatchLink(watchCtx, downlink, func(up bool) {
-		cfg := s.cfg.Get()
-		if cfg.Downlink != downlink {
-			return
-		}
-		if up && cfg.AutoShare && !s.sharer.Status().Active {
-			log.Printf("link up on %s, auto-enabling share", downlink)
-			if _, err := s.sharer.EnableShare(context.Background(), cfg.Uplink, downlink, false); err != nil {
-				log.Printf("auto-share enable: %v", err)
-			}
-		}
-		if !up && s.sharer.Status().Active {
-			log.Printf("link down on %s, disabling share", downlink)
-			if err := s.sharer.DisableShare(context.Background(), downlink); err != nil {
-				log.Printf("auto-share disable: %v", err)
-			}
-		}
+		s.onLinkChange(downlink, up)
 	})
+}
+
+// onLinkChange implements the optional plug/unplug automation. It must
+// be a no-op when auto_share is off: a manual sharing session should
+// survive a brief cable/Pi reboot (otherwise the DHCP server is torn
+// down exactly when the device is trying to renew its lease).
+func (s *Server) onLinkChange(downlink string, up bool) {
+	cfg := s.cfg.Get()
+	if cfg.Downlink != downlink || !cfg.AutoShare {
+		return
+	}
+	if up && !s.sharer.Status().Active {
+		log.Printf("link up on %s, auto-enabling share", downlink)
+		if _, err := s.sharer.EnableShare(context.Background(), cfg.Uplink, downlink, false); err != nil {
+			log.Printf("auto-share enable: %v", err)
+		}
+	}
+	if !up && s.sharer.Status().Active {
+		log.Printf("link down on %s, disabling share", downlink)
+		if err := s.sharer.DisableShare(context.Background(), downlink); err != nil {
+			log.Printf("auto-share disable: %v", err)
+		}
+	}
 }
 
 // --- helpers ---
@@ -337,6 +455,10 @@ func (s *Server) statusPayload() map[string]any {
 	if downlink == "" {
 		downlink = cfg.Downlink
 	}
+	shareError := ""
+	if share.Status == model.ShareStatusError {
+		shareError = share.Message
+	}
 	return map[string]any{
 		"version":     s.opts.Version,
 		"platform":    runtime.GOOS,
@@ -349,7 +471,7 @@ func (s *Server) statusPayload() map[string]any {
 		"downlink":    downlink,
 		"auto_share":  cfg.AutoShare,
 		"share_mode":  cfg.ShareMode,
-		"error":       share.Message,
+		"error":       shareError,
 		"config":      cfg,
 		"config_path": s.cfg.Path(),
 	}
@@ -520,7 +642,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		s.discovery.MergeLeases(leases)
 	}
 	if entries, err := discovery.ScanARP(r.Context()); err == nil && len(entries) > 0 {
-		s.discovery.MergeARP(entries)
+		s.mergeNeighborEntries(entries)
 	}
 	devices := s.discovery.List()
 	if devices == nil {
@@ -779,7 +901,6 @@ func inKnownShareSubnet(ip net.IP) bool {
 // the Windows firewall (direct-cable networks are "Public" profile),
 // while outbound HTTP to the device works fine.
 func (s *Server) probeAgents(ctx context.Context) {
-	client := &http.Client{Timeout: 1200 * time.Millisecond}
 	for _, d := range s.discovery.List() {
 		if d.HasAgent {
 			continue
@@ -800,7 +921,9 @@ func (s *Server) probeAgents(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		resp, err := client.Do(req)
+		reqCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		resp, err := s.client.Do(req.WithContext(reqCtx))
+		cancel()
 		if err != nil {
 			continue
 		}
@@ -817,13 +940,14 @@ func (s *Server) probeAgentAt(ctx context.Context, ip string, port int) bool {
 	if port <= 0 {
 		port = 18080
 	}
-	client := &http.Client{Timeout: 900 * time.Millisecond}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	base := "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+"/healthz", nil)
 	if err != nil {
 		return false
 	}
-	resp, err := client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -832,8 +956,8 @@ func (s *Server) probeAgentAt(ctx context.Context, ip string, port int) bool {
 		return false
 	}
 	hostname, modelName, ethMAC := "", "", ""
-	if req2, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/info", nil); err == nil {
-		if resp2, err := client.Do(req2); err == nil {
+	if req2, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+"/api/info", nil); err == nil {
+		if resp2, err := s.client.Do(req2); err == nil {
 			var env struct {
 				Data struct {
 					Hostname string `json:"hostname"`
@@ -850,33 +974,82 @@ func (s *Server) probeAgentAt(ctx context.Context, ip string, port int) bool {
 	return true
 }
 
-// scanShareSubnetAgents actively HTTP-probes the fixed sharing
-// subnets for pi-agents when none is known yet. This makes the
-// device card appear even if UDP heartbeats are firewalled and
-// sharing was enabled manually via Windows ICS.
+// shareProbeCIDR returns the IPv4 /24 that corresponds to the current
+// direct-link sharing subnet. Probing is deliberately limited to that
+// subnet: scanning both 192.168.137.0/24 and 10.42.0.0/24 regardless
+// of platform flooded the Wi-Fi uplink with unroutable SYNs and could
+// make unrelated WLAN hosts appear as devices.
+func (s *Server) shareProbeCIDR() string {
+	if st := s.sharer.Status(); st.Active && st.Subnet != "" {
+		if _, ipnet, err := net.ParseCIDR(st.Subnet); err == nil {
+			if ones, bits := ipnet.Mask.Size(); bits == 32 && ones == 24 {
+				return ipnet.String()
+			}
+		}
+	}
+	cfg := s.cfg.Get()
+	if cfg.Downlink == "" {
+		return ""
+	}
+	ifc, err := net.InterfaceByName(cfg.Downlink)
+	if err != nil || ifc.Flags&net.FlagUp == 0 {
+		return ""
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip4 := ipnet.IP.To4()
+		ones, bits := ipnet.Mask.Size()
+		if ip4 != nil && bits == 32 && ones == 24 && ip4.IsPrivate() {
+			return ipnet.String()
+		}
+	}
+	return ""
+}
+
+// scanShareSubnetAgents actively HTTP-probes the sharing /24 for
+// pi-agents when none is known online yet. This makes the device card
+// appear even if UDP heartbeats are firewalled and sharing was enabled
+// manually via Windows ICS.
 func (s *Server) scanShareSubnetAgents(ctx context.Context) {
 	for _, d := range s.discovery.List() {
 		if d.HasAgent && d.Online {
 			return // already have a live agent; heartbeats/probes suffice
 		}
 	}
+	cidr := s.shareProbeCIDR()
+	if cidr == "" {
+		return
+	}
+	_, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return
+	}
+	base := ipnet.IP.To4()
+	if base == nil {
+		return
+	}
 	sem := make(chan struct{}, 32)
 	var wg sync.WaitGroup
-	for _, prefix := range []string{"192.168.137.", "10.42.0."} {
-		for i := 2; i <= 254; i++ {
-			ip := prefix + strconv.Itoa(i)
-			wg.Add(1)
-			go func(ip string) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					return
-				}
-				s.probeAgentAt(ctx, ip, 18080)
-			}(ip)
-		}
+	for i := 2; i <= 254; i++ {
+		ip := net.IPv4(base[0], base[1], base[2], byte(i)).String()
+		wg.Add(1)
+		go func(ip string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			s.probeAgentAt(ctx, ip, 18080)
+		}(ip)
 	}
 	wg.Wait()
 }
