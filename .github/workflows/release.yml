@@ -37,7 +37,7 @@ jobs:
       - name: Build release binaries
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/build.sh
+        run: sh ./scripts/build.sh
       - name: Package
         run: |
           cd dist
