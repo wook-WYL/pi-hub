@@ -9,3 +9,5 @@ func openBrowser(url string) error {
 }
 
 func setConsoleTitle(string) {}
+
+func ensureDiscoveryFirewall() error { return nil }

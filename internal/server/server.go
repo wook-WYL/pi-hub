@@ -235,6 +235,7 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 			}
 		case <-sshTicker.C:
 			s.discovery.ProbeSSH(ctx)
+			s.probeAgents(ctx)
 		}
 	}
 }
@@ -675,7 +676,7 @@ func (s *Server) agentProxy(agentPath string, timeout time.Duration) http.Handle
 				fmt.Sprintf("refusing to proxy to non-private agent address %q", target))
 			return
 		}
-		if !s.isKnownDeviceIP(ip) && !s.inShareSubnet(ip) {
+		if !s.isKnownDeviceIP(ip) && !s.inShareSubnet(ip) && !inKnownShareSubnet(ip) {
 			writeErr(w, http.StatusForbidden, "unknown_device_ip",
 				fmt.Sprintf("%s is not a discovered device and not in the active sharing subnet; refusing to proxy", ip))
 			return
@@ -755,4 +756,55 @@ func (s *Server) inShareSubnet(ip net.IP) bool {
 	}
 	_, ipnet, err := net.ParseCIDR(st.Subnet)
 	return err == nil && ipnet.Contains(ip)
+}
+
+// inKnownShareSubnet reports whether ip is in one of Pi-Hub's fixed
+// sharing subnets (Windows 192.168.137.0/24, Linux 10.42.0.0/24),
+// so agent proxying still works when the user enabled Windows ICS
+// manually instead of through Pi-Hub.
+func inKnownShareSubnet(ip net.IP) bool {
+	for _, cidr := range []string{"192.168.137.0/24", "10.42.0.0/24"} {
+		_, ipnet, err := net.ParseCIDR(cidr)
+		if err == nil && ipnet.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// probeAgents HTTP-probes /healthz on known devices that have not
+// been recognised as agents yet. UDP heartbeats can be blocked by
+// the Windows firewall (direct-cable networks are "Public" profile),
+// while outbound HTTP to the device works fine.
+func (s *Server) probeAgents(ctx context.Context) {
+	client := &http.Client{Timeout: 1200 * time.Millisecond}
+	for _, d := range s.discovery.List() {
+		if d.HasAgent {
+			continue
+		}
+		ip := d.EthIP
+		if ip == "" {
+			ip = d.WlanIP
+		}
+		if ip == "" {
+			continue
+		}
+		port := d.AgentPort
+		if port <= 0 {
+			port = 18080
+		}
+		url := "http://" + net.JoinHostPort(ip, strconv.Itoa(port)) + "/healthz"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			s.discovery.MarkAgent(ip, port)
+		}
+	}
 }

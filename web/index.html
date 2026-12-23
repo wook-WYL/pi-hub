@@ -63,6 +63,14 @@
       2. 设备上安装并运行 pi-agent（见 README 的一键安装脚本），它会每 3 秒广播心跳；<br>
       3. 即使没装 agent，只要设备从 Pi-Hub 拿到 DHCP 地址，也会出现在这里（可 SSH，配网需要 agent）。</p>
     </div>
+    <div class="row" style="margin:0 0 10px">
+      <label>手动连接 IP
+        <input id="manualIP" type="text" autocomplete="off" placeholder="192.168.137.42" style="width:160px">
+      </label>
+      <button id="manualSSHBtn" class="btn small" type="button">网页 SSH</button>
+      <button id="manualWifiBtn" class="btn small ghost" type="button">配置 Wi-Fi</button>
+      <span class="muted small">设备没被发现时，可直接输入它的 IP（例如 PuTTY 里能连通的地址）。</span>
+    </div>
     <div id="devicesGrid" class="devices"></div>
   </section>
 

@@ -717,3 +717,18 @@ $("sshDisconnectBtn").addEventListener("click", () => {
   }, 3000);
   setInterval(loadInterfaces, 15000);
 })();
+
+/* ---------- manual IP connect (device not discovered yet) ---------- */
+function manualDevice() {
+  const ip = $("manualIP").value.trim();
+  if (!ip) { toast("请先输入设备 IP"); return null; }
+  return { device_id: "manual-" + ip, hostname: ip, eth_ip: ip, agent_port: 18080, has_agent: true };
+}
+$("manualSSHBtn").addEventListener("click", () => {
+  const d = manualDevice();
+  if (d) openSSH(d);
+});
+$("manualWifiBtn").addEventListener("click", () => {
+  const d = manualDevice();
+  if (d) openWifi(d);
+});

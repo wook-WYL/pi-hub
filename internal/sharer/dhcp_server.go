@@ -375,7 +375,7 @@ func (s *DHCPServer) handle(req *packet) []byte {
 func (s *DHCPServer) Start() error {
 	addr := s.cfg.ListenAddr
 	if addr == "" {
-		addr = net.JoinHostPort(s.cfg.ServerIP.String(), "67")
+		addr = "0.0.0.0:67" // wildcard: broadcast Discovers are not delivered to sockets bound to a specific IP (notably on Windows)
 	}
 	conn, err := net.ListenPacket("udp4", addr)
 	if err != nil {

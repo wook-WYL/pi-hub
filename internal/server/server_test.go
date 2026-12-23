@@ -139,8 +139,10 @@ func TestShareConfigAndStatusShape(t *testing.T) {
 
 func TestAgentProxyByIP(t *testing.T) {
 	s := testServer(t)
-	// Unknown private IP, sharing inactive: refused (SSRF guard).
-	code, resp, _ := do(t, s, "GET", "/api/devices/192.168.137.42/wifi/scan?port=18080", "")
+	// Unknown private IP outside the known share subnets, sharing
+	// inactive: refused (SSRF guard). IPs inside 192.168.137.0/24 /
+	// 10.42.0.0/24 are allowed so manual-ICS setups still work.
+	code, resp, _ := do(t, s, "GET", "/api/devices/192.168.50.42/wifi/scan?port=18080", "")
 	if code != 403 || resp.Error == nil || resp.Error.Code != "unknown_device_ip" {
 		t.Fatalf("unknown ip proxy: %d %+v", code, resp)
 	}

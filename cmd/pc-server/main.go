@@ -134,6 +134,12 @@ func main() {
 	fmt.Printf("        若页面提示权限不足，请右键以管理员身份重新运行。\n")
 	fmt.Printf("========================================\n\n")
 
+	go func() {
+		if err := ensureDiscoveryFirewall(); err != nil {
+			log.Printf("添加发现防火墙规则失败（可能未以管理员身份运行，agent 心跳可能被拦截）：%v", err)
+		}
+	}()
+
 	if !*noBrowser {
 		go func() {
 			time.Sleep(300 * time.Millisecond)

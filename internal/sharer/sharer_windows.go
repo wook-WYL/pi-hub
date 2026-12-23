@@ -191,8 +191,25 @@ if ($nat) {
   New-NetNat -Name 'PiHubNat' -InternalIPInterfaceAddressPrefix '192.168.137.0/24' | Out-Null
   Write-Output 'NAT_CREATED'
 }
+# Routing between the downlink and uplink must be enabled or the
+# NAT has nothing to forward.
+Set-NetIPInterface -InterfaceAlias $env:PIHUB_DOWNLINK -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
+if ($env:PIHUB_UPLINK) {
+  Set-NetIPInterface -InterfaceAlias $env:PIHUB_UPLINK -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
+}
+# Direct-cable networks are usually "Public" profile, so the
+# firewall would otherwise drop DHCP requests and agent heartbeats.
+foreach ($rule in @(
+  @{ Name = 'PiHub-DHCP';      Port = 67;    Remote = '192.168.137.0/24' },
+  @{ Name = 'PiHub-Discovery'; Port = 45678; Remote = 'LocalSubnet' }
+)) {
+  if (-not (Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol UDP -LocalPort $rule.Port -RemoteAddress $rule.Remote -Profile Any | Out-Null
+  }
+}
+Write-Output 'FIREWALL_OK'
 `
-	out, err := runPS(ctx, script, map[string]string{"PIHUB_DOWNLINK": downlink})
+	out, err := runPS(ctx, script, map[string]string{"PIHUB_DOWNLINK": downlink, "PIHUB_UPLINK": uplink})
 	if err != nil {
 		return s.fail(uplink, downlink, fmt.Errorf("配置 NetNat 失败: %w（请确认 Windows 版本支持 NetNat、WinNAT 服务可用，且没有其它软件占用 192.168.137.0/24）", err))
 	}

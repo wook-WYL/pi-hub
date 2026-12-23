@@ -395,3 +395,27 @@ func ProbeSubnet(ctx context.Context, cidr string) error {
 	wg.Wait()
 	return nil
 }
+
+// MarkAgent records that an HTTP probe confirmed a pi-agent at ip,
+// for networks where UDP heartbeats are blocked by a firewall but
+// the device is known via ARP/DHCP. It refreshes freshness like a
+// heartbeat so the device shows online with has_agent=true.
+func (s *Store) MarkAgent(ip string, port int) {
+	now := s.now().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		if d.EthIP == ip || d.WlanIP == ip || d.SourceIP == ip {
+			d.HasAgent = true
+			if port > 0 {
+				d.AgentPort = port
+			}
+			d.LastHeartbeat = now
+			d.LastSeen = now
+			if d.Source == "arp" || d.Source == "dhcp" {
+				d.Source = "agent+" + d.Source
+			}
+			return
+		}
+	}
+}
