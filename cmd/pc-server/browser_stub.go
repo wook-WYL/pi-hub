@@ -14,3 +14,5 @@ func openBrowser(url string) error {
 	}
 	return fmt.Errorf("unsupported platform %s", runtime.GOOS)
 }
+
+func setConsoleTitle(string) {}

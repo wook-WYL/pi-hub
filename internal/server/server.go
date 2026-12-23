@@ -41,6 +41,10 @@ type Options struct {
 	Version       string
 	DiscoveryPort int // default 45678; tests may override
 	NoDiscovery   bool
+	// Listener, when set, is served instead of binding Listen.
+	// main uses it to bind (with port fallback) before opening the
+	// browser, so startup failures are reported synchronously.
+	Listener net.Listener
 }
 
 // Server is the PC-side service.
@@ -182,8 +186,15 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("Pi-Hub PC server listening on http://%s", s.opts.Listen)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if s.opts.Listener != nil {
+			log.Printf("Pi-Hub PC server listening on http://%s", s.opts.Listener.Addr())
+			err = srv.Serve(s.opts.Listener)
+		} else {
+			log.Printf("Pi-Hub PC server listening on http://%s", s.opts.Listen)
+			err = srv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
