@@ -11,9 +11,12 @@ import (
 
 func TestHeartbeatIngestAndSourceCorrection(t *testing.T) {
 	s := NewStore()
+	temp := 47.5
 	s.IngestHeartbeat(model.Heartbeat{
 		DeviceID: "rpi-abc123", Hostname: "raspberrypi", EthMAC: "DC:A6:32:00:00:01",
-		AgentPort: 18080,
+		AgentPort: 18080, Metrics: &model.MetricsBrief{
+			CPUPercent: 12.5, MemoryPercent: 33, DiskPercent: 44, TemperatureC: &temp,
+		},
 	}, "192.168.137.42")
 	list := s.List()
 	if len(list) != 1 {
@@ -25,6 +28,9 @@ func TestHeartbeatIngestAndSourceCorrection(t *testing.T) {
 	}
 	if d.AgentIP() != "192.168.137.42" {
 		t.Fatalf("agent ip %s", d.AgentIP())
+	}
+	if d.Metrics == nil || d.Metrics.CPUPercent != 12.5 || d.Metrics.TemperatureC == nil || *d.Metrics.TemperatureC != 47.5 {
+		t.Fatalf("heartbeat metrics not copied to device: %+v", d.Metrics)
 	}
 }
 

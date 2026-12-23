@@ -129,6 +129,17 @@ func (s *windowsSharer) EnableShare(ctx context.Context, uplink, downlink string
 		s.setInfo(info)
 		return info, fmt.Errorf("%s", info.Message)
 	}
+	// Starting an already-running share must be idempotent. Without this,
+	// a second click on "开启共享" runs the DHCP probe while our own
+	// built-in DHCP server is still answering, sees that self-offer
+	// (192.168.137.1) and overwrites the status with router_detected even
+	// though NetNat/DHCP remain active.
+	if st := s.Status(); st.Active {
+		if st.Downlink != "" && st.Downlink != downlink {
+			return st, fmt.Errorf("共享正在网卡「%s」上运行，请先关闭共享再切换下行网卡", st.Downlink)
+		}
+		return st, nil
+	}
 	note, detected, err := probeGate(ctx, downlink, force)
 	if err != nil {
 		detected.Mode = s.mode

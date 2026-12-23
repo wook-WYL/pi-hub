@@ -179,6 +179,44 @@ func TestAgentProxyByIP(t *testing.T) {
 	}
 }
 
+func TestMetricsProxyForwardsAllowedQuery(t *testing.T) {
+	s := testServer(t)
+	var gotPath, gotQuery, gotToken string
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery, gotToken = r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"ok":true,"data":{"points":[],"total":0,"processes":[]}}`)
+	}))
+	defer fake.Close()
+	var port int
+	fmt.Sscanf(strings.TrimPrefix(fake.URL, "http://127.0.0.1:"), "%d", &port)
+	s.Discovery().IngestHeartbeat(model.Heartbeat{
+		DeviceID: "rpi-metrics", Hostname: "pi", EthIP: "127.0.0.1", AgentPort: port,
+	}, "127.0.0.1")
+	for _, tc := range []struct{ api, wantPath, wantQuery string }{
+		{"/api/devices/rpi-metrics/metrics?port=" + fmt.Sprint(port), "/api/metrics", ""},
+		{fmt.Sprintf("/api/devices/rpi-metrics/metrics/history?minutes=5&port=%d", port), "/api/metrics/history", "minutes=5"},
+		{fmt.Sprintf("/api/devices/rpi-metrics/processes?sort=mem&limit=20&offset=20&q=python&port=%d", port), "/api/processes", "limit=20&offset=20&q=python&sort=mem"},
+	} {
+		gotPath, gotQuery = "", ""
+		req := httptest.NewRequest(http.MethodGet, tc.api, nil)
+		req.Header.Set("Authorization", "Bearer tok-metrics")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", tc.api, rec.Code, rec.Body.String())
+		}
+		if gotPath != tc.wantPath || gotQuery != tc.wantQuery || gotToken != "Bearer tok-metrics" {
+			t.Fatalf("%s proxied path=%q query=%q token=%q", tc.api, gotPath, gotQuery, gotToken)
+		}
+	}
+	// The proxy guard still applies to the new routes.
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/devices/192.168.50.42/metrics", nil))
+	if rec.Code != 403 {
+		t.Fatalf("unknown metrics IP: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 type fakeSharer struct {
 	info         model.ShareInfo
 	enableCalls  int

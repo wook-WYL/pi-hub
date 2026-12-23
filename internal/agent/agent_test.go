@@ -106,3 +106,56 @@ func TestInfoEndpoint(t *testing.T) {
 		t.Fatalf("cpu temp out of range: %v", *st.CPUTempC)
 	}
 }
+
+func TestMetricsAndProcessesEndpoints(t *testing.T) {
+	a := testAgent("s3cret")
+	for _, path := range []string{"/api/metrics", "/api/metrics/history?minutes=10", "/api/processes?sort=cpu&limit=10"} {
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s without token: %d", path, rec.Code)
+		}
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer s3cret")
+		rec = httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s with token: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var resp model.APIResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.OK {
+			t.Fatalf("%s bad envelope: %v %s", path, err, rec.Body.String())
+		}
+	}
+
+	// The metrics snapshot and history must have stable top-level fields
+	// even on non-Linux hosts where the collector is a zero-value stub.
+	a = testAgent("")
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/metrics", nil))
+	for _, key := range []string{`"cpu"`, `"per_core"`, `"memory"`, `"disk"`, `"network"`, `"process_count"`, `"uptime_seconds"`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Fatalf("metrics missing %s: %s", key, rec.Body.String())
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		code int
+	}{
+		{"/api/metrics/history?minutes=0", http.StatusBadRequest},
+		{"/api/metrics/history?minutes=11", http.StatusBadRequest},
+		{"/api/processes?sort=disk", http.StatusBadRequest},
+		{"/api/processes?limit=101", http.StatusBadRequest},
+		{"/api/processes?offset=-1", http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, httptest.NewRequest("GET", tc.path, nil))
+		if rec.Code != tc.code {
+			t.Fatalf("%s: got %d want %d (%s)", tc.path, rec.Code, tc.code, rec.Body.String())
+		}
+	}
+	hb := a.heartbeat()
+	if hb.Metrics == nil {
+		t.Fatal("heartbeat should include the lightweight metrics summary")
+	}
+}

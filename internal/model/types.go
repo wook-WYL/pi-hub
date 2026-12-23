@@ -69,28 +69,140 @@ type Heartbeat struct {
 	AgentPort     int    `json:"agent_port"`
 	TokenRequired bool   `json:"token_required"`
 	Timestamp     int64  `json:"timestamp"`
+	// Metrics is optional and filled by newer agents so the PC can
+	// show a lightweight monitor summary on the device card without
+	// another HTTP request. Older agents simply omit it.
+	Metrics *MetricsBrief `json:"metrics,omitempty"`
 }
 
 // Device is a discovered embedded device (merged from agent
 // heartbeats and DHCP leases).
 type Device struct {
-	DeviceID      string `json:"device_id"`
-	Hostname      string `json:"hostname"`
-	Model         string `json:"model,omitempty"`
-	EthIP         string `json:"eth_ip,omitempty"`
-	EthMAC        string `json:"eth_mac,omitempty"`
-	WlanIP        string `json:"wlan_ip,omitempty"`
-	WlanSSID      string `json:"wlan_ssid,omitempty"`
-	AgentPort     int    `json:"agent_port"`
-	TokenRequired bool   `json:"token_required"`
-	LastSeen      int64  `json:"last_seen"` // unix seconds
-	SourceIP      string `json:"source_ip,omitempty"`
-	Source        string `json:"source"` // agent | dhcp | arp | agent+dhcp | agent+arp ...
-	HasAgent      bool   `json:"has_agent"`
-	Online        bool   `json:"online"`
-	LastHeartbeat int64  `json:"last_heartbeat,omitempty"`
-	SSHReachable  bool   `json:"ssh_reachable"`
-	SSHCheckedAt  int64  `json:"ssh_checked_at,omitempty"`
+	DeviceID      string        `json:"device_id"`
+	Hostname      string        `json:"hostname"`
+	Model         string        `json:"model,omitempty"`
+	EthIP         string        `json:"eth_ip,omitempty"`
+	EthMAC        string        `json:"eth_mac,omitempty"`
+	WlanIP        string        `json:"wlan_ip,omitempty"`
+	WlanSSID      string        `json:"wlan_ssid,omitempty"`
+	AgentPort     int           `json:"agent_port"`
+	TokenRequired bool          `json:"token_required"`
+	LastSeen      int64         `json:"last_seen"` // unix seconds
+	SourceIP      string        `json:"source_ip,omitempty"`
+	Source        string        `json:"source"` // agent | dhcp | arp | agent+dhcp | agent+arp ...
+	HasAgent      bool          `json:"has_agent"`
+	Online        bool          `json:"online"`
+	LastHeartbeat int64         `json:"last_heartbeat,omitempty"`
+	SSHReachable  bool          `json:"ssh_reachable"`
+	SSHCheckedAt  int64         `json:"ssh_checked_at,omitempty"`
+	Metrics       *MetricsBrief `json:"metrics,omitempty"`
+}
+
+// MetricsBrief is the small heartbeat summary shown on a device card.
+type MetricsBrief struct {
+	CPUPercent    float64  `json:"cpu_percent"`
+	MemoryPercent float64  `json:"memory_percent"`
+	DiskPercent   float64  `json:"disk_percent"`
+	TemperatureC  *float64 `json:"temperature_c,omitempty"`
+}
+
+// CPUMetrics is one sampled CPU summary.
+type CPUMetrics struct {
+	Percent      float64   `json:"percent"`
+	PerCore      []float64 `json:"per_core"`
+	Load1        float64   `json:"load1"`
+	Load5        float64   `json:"load5"`
+	Load15       float64   `json:"load15"`
+	FrequencyMHz float64   `json:"frequency_mhz"`
+	TemperatureC *float64  `json:"temperature_c"`
+}
+
+// MemoryMetrics is one sampled memory summary (bytes).
+type MemoryMetrics struct {
+	TotalBytes     uint64  `json:"total_bytes"`
+	UsedBytes      uint64  `json:"used_bytes"`
+	AvailableBytes uint64  `json:"available_bytes"`
+	FreeBytes      uint64  `json:"free_bytes"`
+	BuffersBytes   uint64  `json:"buffers_bytes"`
+	CachedBytes    uint64  `json:"cached_bytes"`
+	Percent        float64 `json:"percent"`
+	SwapTotalBytes uint64  `json:"swap_total_bytes"`
+	SwapUsedBytes  uint64  `json:"swap_used_bytes"`
+	SwapPercent    float64 `json:"swap_percent"`
+}
+
+// DiskMetrics is root-filesystem usage and whole-disk I/O rates.
+type DiskMetrics struct {
+	Path             string  `json:"path"`
+	TotalBytes       uint64  `json:"total_bytes"`
+	UsedBytes        uint64  `json:"used_bytes"`
+	FreeBytes        uint64  `json:"free_bytes"`
+	Percent          float64 `json:"percent"`
+	ReadBytesPerSec  float64 `json:"read_bytes_per_sec"`
+	WriteBytesPerSec float64 `json:"write_bytes_per_sec"`
+}
+
+// NetworkMetrics is one non-loopback interface's traffic snapshot.
+type NetworkMetrics struct {
+	Name          string   `json:"name"`
+	Up            bool     `json:"up"`
+	IPv4          []string `json:"ipv4,omitempty"`
+	RxBytesPerSec float64  `json:"rx_bytes_per_sec"`
+	TxBytesPerSec float64  `json:"tx_bytes_per_sec"`
+}
+
+// MetricsSnapshot is the latest full sample from a device agent.
+type MetricsSnapshot struct {
+	Timestamp     int64            `json:"timestamp"`
+	UptimeSeconds float64          `json:"uptime_seconds"`
+	ProcessCount  int              `json:"process_count"`
+	CPU           CPUMetrics       `json:"cpu"`
+	Memory        MemoryMetrics    `json:"memory"`
+	Disk          DiskMetrics      `json:"disk"`
+	Network       []NetworkMetrics `json:"network"`
+}
+
+// MetricsPoint is one compact history point kept in memory by the agent.
+type MetricsPoint struct {
+	Timestamp            int64    `json:"timestamp"`
+	CPUPercent           float64  `json:"cpu_percent"`
+	TemperatureC         *float64 `json:"temperature_c,omitempty"`
+	MemoryPercent        float64  `json:"memory_percent"`
+	DiskReadBytesPerSec  float64  `json:"disk_read_bytes_per_sec"`
+	DiskWriteBytesPerSec float64  `json:"disk_write_bytes_per_sec"`
+	NetworkRxBytesPerSec float64  `json:"network_rx_bytes_per_sec"`
+	NetworkTxBytesPerSec float64  `json:"network_tx_bytes_per_sec"`
+}
+
+// MetricsHistory is returned by the agent's metrics history endpoint.
+type MetricsHistory struct {
+	IntervalMS int            `json:"interval_ms"`
+	MaxMinutes int            `json:"max_minutes"`
+	Points     []MetricsPoint `json:"points"`
+}
+
+// ProcessInfo is a read-only process row. Full command-line arguments
+// are deliberately not exposed because they commonly contain secrets.
+type ProcessInfo struct {
+	PID           int     `json:"pid"`
+	Name          string  `json:"name"`
+	Exe           string  `json:"exe,omitempty"`
+	Service       string  `json:"service,omitempty"`
+	State         string  `json:"state"`
+	CPUPercent    float64 `json:"cpu_percent"`
+	MemoryBytes   uint64  `json:"memory_bytes"`
+	MemoryPercent float64 `json:"memory_percent"`
+	Threads       int     `json:"threads"`
+	StartedAt     int64   `json:"started_at,omitempty"`
+	UptimeSeconds int64   `json:"uptime_seconds"`
+}
+
+// ProcessList is one page of sampled processes.
+type ProcessList struct {
+	Timestamp      int64         `json:"timestamp"`
+	SampleWindowMS int64         `json:"sample_window_ms"`
+	Total          int           `json:"total"`
+	Processes      []ProcessInfo `json:"processes"`
 }
 
 // AgentIP returns the best address to reach the device's agent on:

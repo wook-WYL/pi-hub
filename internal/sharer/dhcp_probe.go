@@ -77,10 +77,12 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 	// Prefer binding to the interface's own IPv4 (forces egress on
 	// that interface) at port 68; degrade gracefully.
 	bindIP := "0.0.0.0"
+	ownIPs := map[string]bool{}
 	if addrs, err := ifc.Addrs(); err == nil {
 		for _, a := range addrs {
 			if ipnet, ok := a.(*net.IPNet); ok {
 				if ip4 := ipnet.IP.To4(); ip4 != nil {
+					ownIPs[ip4.String()] = true
 					if ip4.IsLinkLocalUnicast() || ip4.IsLoopback() || ip4.IsUnspecified() {
 						continue // APIPA/loopback is not a usable DHCP source
 					}
@@ -175,6 +177,13 @@ func ProbeDHCP(ctx context.Context, ifaceName string, timeout time.Duration) (Pr
 		if res, ok := ParseOffer(buf[:n], xid); ok {
 			if res.OfferFrom == "" && src != nil {
 				res.OfferFrom = src.IP.String()
+			}
+			// Windows ICS (SharedAccess) can keep a DHCP endpoint on the
+			// gateway address even after its sharing switch is off.
+			// Never mistake our own adapter's address for an external
+			// router and block Pi-Hub from starting.
+			if ownIPs[res.OfferFrom] {
+				continue
 			}
 			return res, nil
 		}

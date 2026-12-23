@@ -119,6 +119,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		_ = ws.WriteMessage(websocket.TextMessage, data)
 	}
+	sendJSON := func(v any) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_ = ws.WriteMessage(websocket.TextMessage, data)
+	}
 	sendBinary := func(b []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -245,6 +255,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
+	sftpSess := newSFTPSession(client)
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -288,6 +299,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	closeAll := func() {
 		once.Do(func() {
 			close(done)
+			sftpSess.Close()
 			_ = session.Close()
 			_ = client.Close()
 			_ = ws.Close()
@@ -359,6 +371,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case websocket.TextMessage:
 			var ctrl struct {
 				Type string `json:"type"`
+				ID   string `json:"id"`
+				Path string `json:"path"`
 				Cols int    `json:"cols"`
 				Rows int    `json:"rows"`
 				Data string `json:"data"`
@@ -373,6 +387,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			case "input":
 				_, _ = stdin.Write([]byte(ctrl.Data))
+			case "file.list", "file.read":
+				reqType, reqID, reqPath := ctrl.Type, ctrl.ID, ctrl.Path
+				go func() {
+					sendJSON(sftpSess.Handle(reqType, reqID, reqPath))
+				}()
 			}
 		}
 	}

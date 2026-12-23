@@ -114,47 +114,184 @@
 
 <!-- SSH terminal modal -->
 <div id="sshModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sshTitle">
-  <div class="modal-box wide">
-    <div class="card-head">
-      <h2 id="sshTitle">SSH 终端</h2>
-      <button class="btn ghost" type="button" data-close="sshModal">✕</button>
-    </div>
-    <div class="form-grid ssh-form">
-      <label>主机 <input id="sshHost" type="text" autocomplete="off" placeholder="192.168.137.42"></label>
-      <label>端口 <input id="sshPort" type="number" value="22" min="1" max="65535"></label>
-      <label>用户名 <input id="sshUser" type="text" autocomplete="off" placeholder="pi"></label>
-      <label>认证方式
-        <select id="sshAuthType">
-          <option value="password">密码</option>
-          <option value="key">私钥</option>
-        </select>
-      </label>
-      <label id="sshPasswordWrap">密码
-        <input id="sshPassword" type="password" autocomplete="current-password">
-      </label>
-      <label id="sshKeyWrap" class="hidden">私钥（PEM，不落盘）
-        <textarea id="sshKey" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-      </label>
-      <label id="sshPassphraseWrap" class="hidden">私钥口令（可选）
-        <input id="sshPassphrase" type="password" autocomplete="off">
-      </label>
-      <label>Host Key 策略
-        <select id="sshPolicy">
-          <option value="tofu">TOFU（首次信任并固定指纹，推荐）</option>
-          <option value="strict">Strict（known_hosts 校验）</option>
-          <option value="insecure">Insecure（不校验，不安全）</option>
-        </select>
-      </label>
-    </div>
-    <p id="sshPolicyWarn" class="banner warn hidden">⚠️ Insecure 模式不校验服务器身份，可能连到伪造设备。仅在隔离的直连网线环境下临时使用。</p>
-    <div class="row wrap">
-      <button id="sshConnectBtn" class="btn primary" type="button">连接</button>
-      <button id="sshDisconnectBtn" class="btn" type="button" disabled>断开</button>
-      <span id="sshStatus" class="muted"></span>
+  <div class="modal-box ssh-workbench" id="sshWorkbench">
+    <div class="ssh-titlebar">
+      <div class="ssh-title-left">
+        <h2 id="sshTitle">SSH 终端</h2>
+        <span id="sshStatus" class="status-pill">未连接</span>
+      </div>
+      <div class="row" style="margin:0">
+        <button id="sshFullscreenBtn" class="btn ghost small" type="button" title="切换全屏">⛶ 全屏</button>
+        <button class="btn ghost" type="button" data-close="sshModal" title="关闭">✕</button>
+      </div>
     </div>
     <p id="sshFingerprint" class="muted small mono"></p>
-    <div id="sshTabs" class="ssh-tabs"></div>
-    <div id="terminal" class="terminal"></div>
+    <details id="sshConnectDetails" class="ssh-connect-details" open>
+      <summary>连接设置</summary>
+      <div class="form-grid ssh-form">
+        <label>主机 <input id="sshHost" type="text" autocomplete="off" placeholder="192.168.137.42"></label>
+        <label>端口 <input id="sshPort" type="number" value="22" min="1" max="65535"></label>
+        <label>用户名 <input id="sshUser" type="text" autocomplete="off" placeholder="pi"></label>
+        <label>认证方式
+          <select id="sshAuthType">
+            <option value="password">密码</option>
+            <option value="key">私钥</option>
+          </select>
+        </label>
+        <label id="sshPasswordWrap">密码
+          <input id="sshPassword" type="password" autocomplete="current-password">
+        </label>
+        <label id="sshKeyWrap" class="hidden">私钥（PEM，不落盘）
+          <textarea id="sshKey" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        </label>
+        <label id="sshPassphraseWrap" class="hidden">私钥口令（可选）
+          <input id="sshPassphrase" type="password" autocomplete="off">
+        </label>
+        <label>Host Key 策略
+          <select id="sshPolicy">
+            <option value="tofu">TOFU（首次信任并固定指纹，推荐）</option>
+            <option value="strict">Strict（known_hosts 校验）</option>
+            <option value="insecure">Insecure（不校验，不安全）</option>
+          </select>
+        </label>
+      </div>
+      <p id="sshPolicyWarn" class="banner warn hidden">⚠️ Insecure 模式不校验服务器身份，可能连到伪造设备。仅在隔离的直连网线环境下临时使用。</p>
+      <div class="row wrap">
+        <button id="sshConnectBtn" class="btn primary" type="button">连接</button>
+        <button id="sshDisconnectBtn" class="btn" type="button" disabled>断开</button>
+      </div>
+    </details>
+
+    <div id="sshWorkspace" class="ssh-workspace">
+      <div class="ssh-toolbar">
+        <div id="sshTabs" class="ssh-tabs"></div>
+        <div class="ssh-tools">
+          <button id="sshSidebarToggleBtn" class="btn small ghost" type="button" title="显示或隐藏侧栏">☰ 侧栏</button>
+          <button id="sshCopyBtn" class="btn small ghost" type="button" title="复制终端选中文本">复制</button>
+          <button id="sshPasteBtn" class="btn small ghost" type="button" title="粘贴到终端">粘贴</button>
+          <button id="sshClearBtn" class="btn small ghost" type="button" title="清屏">清屏</button>
+          <button id="sshFontDownBtn" class="btn small ghost" type="button" title="缩小终端字体">A−</button>
+          <button id="sshFontUpBtn" class="btn small ghost" type="button" title="放大终端字体">A+</button>
+        </div>
+      </div>
+      <div class="ssh-body">
+        <aside id="sshSidebar" class="ssh-sidebar" aria-label="SSH 侧栏">
+          <div class="side-tabs" role="tablist">
+            <button id="sshTabFiles" class="side-tab active" type="button" data-ssh-side="files">文件</button>
+            <button id="sshTabCommands" class="side-tab" type="button" data-ssh-side="commands">指令</button>
+          </div>
+          <div id="sshFilesPane" class="side-pane">
+            <div id="sshFileQuick" class="file-quick">
+              <button class="btn tiny" type="button" data-file-path="" title="主目录">~</button>
+              <button class="btn tiny" type="button" data-file-path="/" title="根目录">/</button>
+              <button class="btn tiny" type="button" data-file-path="/etc" title="/etc">/etc</button>
+              <button class="btn tiny" type="button" data-file-path="/var/log" title="/var/log">/var/log</button>
+              <button class="btn tiny" type="button" data-file-path="/boot/firmware" title="/boot/firmware">/boot/firmware</button>
+              <button id="sshFileUpBtn" class="btn tiny" type="button" title="上一级">↑</button>
+              <button id="sshFileRefreshBtn" class="btn tiny" type="button" title="刷新目录">↻</button>
+            </div>
+            <div id="sshFileBreadcrumb" class="file-breadcrumb"><span class="muted small">连接后显示目录</span></div>
+            <label class="check small"><input id="sshFileHidden" type="checkbox"> 显示隐藏文件</label>
+            <div id="sshFileList" class="file-list"><div class="muted small">尚未连接</div></div>
+            <div id="sshFileStatus" class="muted tiny file-status"></div>
+          </div>
+          <div id="sshCommandsPane" class="side-pane hidden">
+            <h4>内置只读指令</h4>
+            <div id="sshBuiltinCmds" class="cmd-list"></div>
+            <h4>自定义指令 <span class="muted tiny">（仅保存在本浏览器）</span></h4>
+            <div id="sshCustomCmds" class="cmd-list"></div>
+            <form id="sshCmdForm" class="cmd-form">
+              <input id="sshCmdName" type="text" maxlength="40" placeholder="名称" autocomplete="off">
+              <input id="sshCmdText" type="text" maxlength="500" placeholder="命令（不要包含密码或密钥）" autocomplete="off">
+              <label class="check tiny"><input id="sshCmdConfirm" type="checkbox" checked> 执行前确认</label>
+              <button class="btn small primary" type="submit">添加指令</button>
+            </form>
+          </div>
+        </aside>
+        <div id="sshResizer" class="ssh-resizer" title="拖动调整侧栏宽度"></div>
+        <div class="ssh-main">
+          <div id="terminal" class="terminal"></div>
+          <div id="sshQuickBar" class="quick-bar" aria-label="常用指令快捷执行"></div>
+        </div>
+      </div>
+      <div id="sshFilePreview" class="file-preview hidden">
+        <div class="file-preview-head">
+          <div><strong id="sshPreviewName"></strong> <span id="sshPreviewMeta" class="muted small"></span></div>
+          <button id="sshPreviewClose" class="btn small ghost" type="button">关闭预览</button>
+        </div>
+        <pre id="sshPreviewContent"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Performance monitoring modal -->
+<div id="metricsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="metricsTitle">
+  <div class="modal-box monitor-box">
+    <div class="card-head">
+      <div>
+        <h2 id="metricsTitle">性能监控</h2>
+        <p id="metricsSubtitle" class="muted small"></p>
+      </div>
+      <div class="row" style="margin:0">
+        <span id="metricsUpdated" class="muted small"></span>
+        <button class="btn ghost" type="button" data-close="metricsModal" title="关闭">✕</button>
+      </div>
+    </div>
+    <div class="row wrap" style="margin-top:.2rem">
+      <label class="check small">Agent Token（仅本页会话）
+        <input id="metricsToken" type="password" autocomplete="off" placeholder="设备启用 token 时填写" style="width:220px">
+      </label>
+      <span class="muted tiny">每 2 秒刷新 · 历史只保存在设备内存</span>
+    </div>
+    <div id="metricsNotice" class="banner warn hidden"></div>
+    <div id="metricsLoading" class="empty">正在读取设备监控…</div>
+    <div id="metricsBody" class="hidden">
+      <div class="metric-grid">
+        <article class="metric-tile"><span>CPU</span><strong id="metricCpu">—</strong><small id="metricCpuSub">—</small></article>
+        <article class="metric-tile"><span>温度</span><strong id="metricTemp">—</strong><small id="metricTempSub">—</small></article>
+        <article class="metric-tile"><span>内存</span><strong id="metricMem">—</strong><small id="metricMemSub">—</small></article>
+        <article class="metric-tile"><span>根分区</span><strong id="metricDisk">—</strong><small id="metricDiskSub">—</small></article>
+        <article class="metric-tile"><span>运行时间</span><strong id="metricUptime">—</strong><small id="metricUptimeSub">—</small></article>
+      </div>
+      <div class="charts-grid">
+        <div class="chart-card"><h3>CPU 使用率 <span class="muted tiny">最近 10 分钟</span></h3><canvas id="metricChartCpu" class="metric-chart" aria-label="CPU 使用率历史曲线"></canvas></div>
+        <div class="chart-card"><h3>温度 <span class="muted tiny">°C</span></h3><canvas id="metricChartTemp" class="metric-chart" aria-label="温度历史曲线"></canvas></div>
+        <div class="chart-card"><h3>内存占用 <span class="muted tiny">%</span></h3><canvas id="metricChartMem" class="metric-chart" aria-label="内存占用历史曲线"></canvas></div>
+        <div class="chart-card"><h3>网络吞吐 <span class="muted tiny">接收 / 发送</span></h3><canvas id="metricChartNet" class="metric-chart" aria-label="网络吞吐历史曲线"></canvas></div>
+      </div>
+      <h3>CPU 核心</h3>
+      <div id="metricCores" class="core-bars"></div>
+      <h3>网络接口</h3>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>接口</th><th>状态</th><th>IPv4</th><th>接收</th><th>发送</th></tr></thead>
+          <tbody id="metricNetRows"></tbody>
+        </table>
+      </div>
+      <div class="proc-head">
+        <h3>运行程序 <span id="metricProcCount" class="muted small"></span></h3>
+        <div class="row wrap" style="margin:0">
+          <input id="metricProcSearch" type="search" placeholder="搜索程序 / 服务 / PID" autocomplete="off" style="width:210px">
+          <select id="metricProcSort" style="width:130px">
+            <option value="cpu">按 CPU 排序</option>
+            <option value="mem">按内存排序</option>
+          </select>
+          <button id="metricProcRefreshBtn" class="btn small" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table proc-table">
+          <thead><tr><th>PID</th><th>程序</th><th>所属服务</th><th>CPU</th><th>内存</th><th>状态</th><th>运行时间</th></tr></thead>
+          <tbody id="metricProcBody"></tbody>
+        </table>
+      </div>
+      <div class="row" style="justify-content:flex-end">
+        <button id="metricProcPrevBtn" class="btn small" type="button">上一页</button>
+        <span id="metricProcPage" class="muted small"></span>
+        <button id="metricProcNextBtn" class="btn small" type="button">下一页</button>
+      </div>
+    </div>
   </div>
 </div>
 

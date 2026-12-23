@@ -26,6 +26,7 @@ import (
 	"github.com/wook-WYL/pi-hub/internal/discovery"
 	"github.com/wook-WYL/pi-hub/internal/model"
 	"github.com/wook-WYL/pi-hub/internal/sharer"
+	"github.com/wook-WYL/pi-hub/internal/sysmon"
 	"github.com/wook-WYL/pi-hub/internal/wifi"
 )
 
@@ -45,6 +46,7 @@ type Agent struct {
 	cfg     Config
 	started time.Time
 	mux     *http.ServeMux
+	metrics *sysmon.Collector
 
 	mu       sync.Mutex
 	deviceID string
@@ -64,7 +66,8 @@ func New(cfg Config) *Agent {
 	if cfg.Wifi == nil {
 		cfg.Wifi = wifi.New()
 	}
-	a := &Agent{cfg: cfg, started: time.Now()}
+	a := &Agent{cfg: cfg, started: time.Now(), metrics: sysmon.NewCollector()}
+	a.metrics.Sample() // prime the first sample; CPU deltas become meaningful on the next tick
 	a.mux = http.NewServeMux()
 	a.mux.HandleFunc("GET /healthz", a.handleHealth)
 	a.mux.Handle("GET /api/info", a.auth(http.HandlerFunc(a.handleStatus)))
@@ -73,6 +76,9 @@ func New(cfg Config) *Agent {
 	a.mux.Handle("POST /api/wifi/connect", a.auth(http.HandlerFunc(a.handleConnect)))
 	a.mux.Handle("GET /api/wifi/saved", a.auth(http.HandlerFunc(a.handleSaved)))
 	a.mux.Handle("DELETE /api/wifi/saved", a.auth(http.HandlerFunc(a.handleDeleteSaved)))
+	a.mux.Handle("GET /api/metrics", a.auth(http.HandlerFunc(a.handleMetrics)))
+	a.mux.Handle("GET /api/metrics/history", a.auth(http.HandlerFunc(a.handleMetricsHistory)))
+	a.mux.Handle("GET /api/processes", a.auth(http.HandlerFunc(a.handleProcesses)))
 	return a
 }
 
@@ -110,6 +116,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if !a.cfg.NoBroadcast {
 		go a.broadcastLoop(ctx)
 	}
+	go a.metricsLoop(ctx)
 	select {
 	case err := <-errCh:
 		return err
@@ -261,6 +268,22 @@ func (a *Agent) heartbeat() model.Heartbeat {
 		WlanIP: st.WlanIP, WlanSSID: st.WlanSSID,
 		AgentPort: st.AgentPort, TokenRequired: st.TokenRequired,
 		Timestamp: time.Now().Unix(),
+		Metrics:   a.metrics.Brief(),
+	}
+}
+
+// metricsLoop drives the 2-second collector. History is kept in memory
+// (last 10 minutes) and never persisted.
+func (a *Agent) metricsLoop(ctx context.Context) {
+	ticker := time.NewTicker(sysmon.SampleInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.metrics.Sample()
+		}
 	}
 }
 
@@ -490,4 +513,62 @@ func (a *Agent) handleDeleteSaved(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, model.OK(map[string]any{"deleted": true}))
+}
+
+func (a *Agent) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	snap, ok := a.metrics.Latest()
+	if !ok {
+		writeErr(w, http.StatusServiceUnavailable, "metrics_unavailable", "metrics collector has not produced a sample yet")
+		return
+	}
+	writeJSON(w, http.StatusOK, model.OK(snap))
+}
+
+func (a *Agent) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
+	minutes := sysmon.MaxMinutes
+	if raw := r.URL.Query().Get("minutes"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > sysmon.MaxMinutes {
+			writeErr(w, http.StatusBadRequest, "bad_request", "minutes must be an integer between 1 and 10")
+			return
+		}
+		minutes = v
+	}
+	writeJSON(w, http.StatusOK, model.OK(a.metrics.History(minutes)))
+}
+
+func (a *Agent) handleProcesses(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sortBy := q.Get("sort")
+	if sortBy == "" {
+		sortBy = "cpu"
+	}
+	if sortBy != "cpu" && sortBy != "mem" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "sort must be cpu or mem")
+		return
+	}
+	limit := 30
+	if raw := q.Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 100 {
+			writeErr(w, http.StatusBadRequest, "bad_request", "limit must be between 1 and 100")
+			return
+		}
+		limit = v
+	}
+	offset := 0
+	if raw := q.Get("offset"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 || v > 100000 {
+			writeErr(w, http.StatusBadRequest, "bad_request", "offset must be a non-negative integer")
+			return
+		}
+		offset = v
+	}
+	query := strings.TrimSpace(q.Get("q"))
+	if len(query) > 128 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "query is too long")
+		return
+	}
+	writeJSON(w, http.StatusOK, model.OK(a.metrics.Processes(sortBy, limit, offset, query)))
 }

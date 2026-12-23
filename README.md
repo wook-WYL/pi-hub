@@ -5,7 +5,9 @@
 - 网线直连共享 PC 的 Wi-Fi 又繁琐又不稳定；
 - 不知道设备拿到了什么 IP；
 - SSH 连接要开一堆工具；
-- 切换无线配网要给设备接显示器键盘。
+- 切换无线配网要给设备接显示器键盘；
+- 想快速查看树莓派负载、温度、磁盘、网络和占用资源的程序；
+- 想一边在网页终端操作，一边浏览远端目录、执行常用只读命令。
 
 Pi-Hub 在 PC 上跑一个本地轻量 HTTP/WebSocket 服务，自动打开浏览器访问
 `http://127.0.0.1:8080`；设备上跑一个小 agent，广播心跳并提供 Wi-Fi 配网 API。
@@ -160,8 +162,39 @@ sudo systemctl daemon-reload
   NetworkManager + systemd 的 Linux 嵌入式系统。
 - 仅依赖 `nmcli` 做 Wi-Fi 操作；没有 nmcli 时 `/api/wifi/*` 返回
   `503 nmcli_unavailable` 并说明原因，心跳与状态接口仍工作。
+- 性能监控/进程列表只读取 Linux 标准 `/proc` 与 `/sys`，不依赖 `top`、`ps`、
+  Python 或额外软件包。文件浏览使用远端 OpenSSH 自带的 SFTP 子系统。
 - agent 以 root 运行（systemd unit 中 `User=root`），因为 nmcli 修改
   系统连接需要权限。介意的话可改 unit 为普通用户并配 polkit 规则。
+
+## 性能监控与 SSH 工作台
+
+### 性能监控（只读）
+
+- 设备卡片显示心跳摘要：CPU、温度、内存、根分区占用。
+- 点击「性能监控」打开面板：CPU 总占用/各核心/负载/频率、温度、内存/Swap、
+  根分区容量与整盘读写速率、网卡状态/IP/实时收发送速率、运行时长与进程数。
+- 最近 **10 分钟**曲线（2 秒采样）由 agent 在内存中保留，不落盘、不新增数据库；
+  agent 重启后历史清空。
+- 进程表显示 PID、程序名、可执行文件基名、所属 systemd 服务、CPU%、内存、
+  状态、线程数与运行时间，可按 CPU/内存排序、搜索、分页（每页最多 100）。
+  **不返回完整命令行参数**，避免把参数里的 Token/密码暴露到界面。
+- 浏览器只在监控面板打开时轮询（约 2 秒）；关闭面板或页面不可见时暂停。
+
+### SSH 工作台
+
+- 原有 xterm.js 终端保留，弹窗改为大尺寸工作台：连接设置可折叠，终端工具栏
+  支持复制选中、粘贴、清屏、字体缩放、全屏；左侧栏可隐藏/拖动调宽。
+- **文件**页签通过同一个已认证 SSH 连接按需打开 SFTP 子系统（不再次输入密码、
+  不额外开放端口），支持目录浏览、面包屑、快捷目录、显示隐藏文件、符号链接目标、
+  文件大小/时间/权限与只读文本预览。
+  - 预览上限 **256 KB**；二进制/非 UTF-8 文件拒绝预览；单目录最多返回 1000 项。
+  - **只读**：v0.1.6 不提供上传、编辑、删除或执行远端文件。
+- **指令**页签与终端底部快捷条提供内置只读指令：系统信息、温度、内存、磁盘、
+  网络、进程 Top、失败服务、Pi-Hub Agent 状态/日志、当前目录；点击直接发送到
+  当前活动终端。
+- 自定义指令保存在本机浏览器 `localStorage`（不保存密码/密钥/Token），支持
+  上移/下移/删除；默认勾选「执行前确认」，内置只读指令不需确认。
 
 ## SSH 与安全模型
 
@@ -187,6 +220,10 @@ sudo systemctl daemon-reload
 - 配网代理防 SSRF：`/api/devices/{ip}/wifi/...?port=` 中的 IP 必须是
   已发现设备（心跳/租约/ARP）的地址，或位于当前共享网段内，且为
   私有/回环/链路本地地址，port 有界（1–65535）；无法代理到任意内网地址。
+- 性能/进程代理沿用相同的设备与网段校验；新端点均为只读，并受 agent token 鉴权。
+  SFTP 文件浏览复用终端已经认证的 SSH `ssh.Client`，不额外保存凭据；文件名与预览
+  内容按纯文本渲染，目录/预览大小有上限。自定义快捷指令只存浏览器本地，可能含敏感
+  信息时请勿写入。
 - 配置文件（`config.json`，权限 0600）只存网卡选择、模式、SSH 用户名等偏好，
   不存任何密码、密钥或 token。
 
@@ -213,7 +250,10 @@ sudo systemctl daemon-reload
 | GET | `/api/devices/{ip}/wifi/saved?port=18080` | 已保存 Wi-Fi 列表 |
 | DELETE | `/api/devices/{ip}/wifi/saved?port=18080&name=` | 删除已保存网络 |
 | WS | `/ws/events` | 实时推送 `{type:"state",status,devices}`（状态变化时推送，前端断开自动重连+轮询兜底） |
-| WS | `/ws/ssh?host=<ip>&port=22&user=<user>` | SSH 终端：首帧鉴权 JSON `{password}` 或 `{private_key}`，之后二进制=终端 IO，文本 JSON=`{type:"resize",cols,rows}` |
+| WS | `/ws/ssh?host=<ip>&port=22&user=<user>` | SSH 终端：首帧鉴权 JSON `{password}` 或 `{private_key}`，之后二进制=终端 IO，文本 JSON=`resize` / `input` / `file.list` / `file.read`（只读，文件响应同属 `file.*` 文本消息） |
+| GET | `/api/devices/{ip}/metrics?port=18080` | 代理到 agent 的最新性能快照 |
+| GET | `/api/devices/{ip}/metrics/history?port=18080&minutes=10` | 代理到 agent 的内存历史曲线（1–10 分钟） |
+| GET | `/api/devices/{ip}/processes?port=18080&sort=cpu&limit=30&offset=0&q=` | 代理到 agent 的进程列表（只返回程序名/可执行文件基名，不含命令行参数） |
 
 ### pi-agent（设备 :18080）
 
@@ -226,10 +266,15 @@ sudo systemctl daemon-reload
 | POST | `/api/wifi/connect` | `{ssid, password}` 连接并轮询 IP（超时报错） |
 | GET | `/api/wifi/saved` | 已保存 Wi-Fi 配置 |
 | DELETE | `/api/wifi/saved?uuid=&name=` | 删除已保存配置 |
+| GET | `/api/metrics` | 最新性能快照：CPU/各核/负载/频率/温度、内存、根分区/整盘 I/O、网络速率 |
+| GET | `/api/metrics/history?minutes=10` | 最近 10 分钟（2 秒采样，内存环形缓冲）历史点 |
+| GET | `/api/processes?sort=cpu&limit=30&offset=0&q=` | 进程列表；`sort=cpu|mem`、`limit` 1–100、支持程序/服务/PID 搜索 |
 
 心跳协议：agent 每 3 秒向所有激活 IPv4 网卡的广播地址 UDP `45678` 发送 JSON：
 `device_id, hostname, model, eth_ip, eth_mac, wlan_ip, wlan_ssid,
-agent_port, token_required, timestamp`。PC 端合并策略：UDP 心跳 + DHCP 租约表 +
+agent_port, token_required, timestamp, metrics（可选摘要）`。`metrics` 包含
+`cpu_percent, memory_percent, disk_percent, temperature_c`，用于设备卡片快速显示；
+旧版 agent 不带该字段时仍兼容。PC 端合并策略：UDP 心跳 + DHCP 租约表 +
 ARP/邻居表扫描（Linux 读 `/proc/net/arp`；Windows 用 PowerShell
 `Get-NetNeighbor` 结构化输出）+ TCP :22 探测，按 MAC/IP 合并为统一设备列表，
 以 `has_agent` 区分是否装了 agent；共享开启时还会对共享网段做受控 ARP 探测
@@ -285,6 +330,8 @@ ARP/邻居表扫描（Linux 读 `/proc/net/arp`；Windows 用 PowerShell
 xterm.js 5.5.0 与 xterm-addon-fit 0.10.0 已 vendored 在 `web/vendor/`
 （来源与许可证见 `web/vendor/README.md`），运行时不依赖 CDN；
 仅当 vendor 文件被人为删除时，前端才会回退到 jsDelivr CDN 并在页面提示。
+PC 端文件浏览使用纯 Go 客户端 `github.com/pkg/sftp v1.13.9`（不引入 CGO 或额外
+系统依赖），曲线为原生 Canvas 绘制。
 
 ```sh
 go mod tidy
@@ -312,6 +359,7 @@ pi-hub/
 │   ├── sharer/        跨平台共享接口、DHCP 探测/服务器、Win/Linux 实现
 │   ├── discovery/     UDP 心跳监听、租约合并、SSH 探测
 │   ├── sshproxy/      WebSocket <-> SSH PTY 代理
+│   ├── sysmon/        设备端 /proc /sys 只读性能与进程采集（Linux，含 stub）
 │   ├── wifi/          nmcli 封装（扫描/连接/已保存/删除）
 │   ├── agent/         pi-agent 核心（状态采集、心跳、HTTP API）
 │   ├── server/        pc-server 核心（REST、agent 代理、静态资源）
@@ -350,8 +398,12 @@ sudo ./install-agent.sh
 
 ## 真机验证
 
-Windows + Raspberry Pi 5 的 v0.1.5 测试过程、根因分析、已验证项与环境限制见
-[docs/REAL_DEVICE_TEST_v0.1.5.md](docs/REAL_DEVICE_TEST_v0.1.5.md)。
+Windows + Raspberry Pi 5 的测试记录：
+
+- v0.1.6：性能监控、进程/服务列表、SSH SFTP 文件浏览与快捷指令 —
+  [docs/REAL_DEVICE_TEST_v0.1.6.md](docs/REAL_DEVICE_TEST_v0.1.6.md)
+- v0.1.5：NetNat/ICS、DHCP、发现与 Wi-Fi 配网修复 —
+  [docs/REAL_DEVICE_TEST_v0.1.5.md](docs/REAL_DEVICE_TEST_v0.1.5.md)
 
 ## License
 

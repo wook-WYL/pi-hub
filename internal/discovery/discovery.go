@@ -136,6 +136,7 @@ func (s *Store) IngestHeartbeat(hb model.Heartbeat, sourceIP string) {
 		LastHeartbeat: now,
 		SSHReachable:  sshReachable,
 		SSHCheckedAt:  sshChecked,
+		Metrics:       hb.Metrics,
 	}
 	if d.Hostname == "" {
 		d.Hostname = hb.DeviceID
