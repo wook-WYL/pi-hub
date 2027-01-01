@@ -223,6 +223,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /api/devices/{target}/wifi/connect", s.agentProxy("/api/wifi/connect", 90*time.Second))
 	mux.HandleFunc("GET /api/devices/{target}/wifi/saved", s.agentProxy("/api/wifi/saved", 20*time.Second))
 	mux.HandleFunc("DELETE /api/devices/{target}/wifi/saved", s.agentProxy("/api/wifi/saved", 20*time.Second))
+	mux.HandleFunc("POST /api/devices/{target}/wifi/saved/connect", s.agentProxy("/api/wifi/saved/connect", 90*time.Second))
 	mux.HandleFunc("GET /api/devices/{target}/metrics", s.agentProxy("/api/metrics", 5*time.Second))
 	mux.HandleFunc("GET /api/devices/{target}/metrics/history", s.agentProxy("/api/metrics/history", 5*time.Second))
 	mux.HandleFunc("GET /api/devices/{target}/processes", s.agentProxy("/api/processes", 10*time.Second))

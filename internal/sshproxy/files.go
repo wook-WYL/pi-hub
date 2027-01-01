@@ -1,6 +1,7 @@
 package sshproxy
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -64,11 +65,33 @@ type fileListResult struct {
 }
 
 type fileReadResult struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Content string `json:"content"`
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	Modified int64  `json:"modified"`
+	SHA256   string `json:"sha256"`
+	Content  string `json:"content"`
+}
+
+type fileSaveResult struct {
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	Modified int64  `json:"modified"`
+	SHA256   string `json:"sha256"`
+	Created  bool   `json:"created"`
+}
+
+// fileRequest carries text/control fields for read-only file.list/read and
+// the explicit text-save operations file.write/file.create.
+type fileRequest struct {
+	Type     string
+	ID       string
+	Path     string
+	Content  string
+	BaseHash string
 }
 
 type fileError struct {
@@ -94,21 +117,26 @@ func (s *sftpSession) openLocked() error {
 	return nil
 }
 
-// Handle executes a read-only file request and returns the JSON object
-// to send back on the WebSocket. Only file.list and file.read exist.
-func (s *sftpSession) Handle(reqType, id, rawPath string) any {
+// Handle executes a file request and returns the JSON object to send back
+// on the WebSocket. Supported operations: list/read and owner-permission
+// text save (write existing / create new). There is no delete/upload API.
+func (s *sftpSession) Handle(req fileRequest) any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.openLocked(); err != nil {
-		return fileErr(id, "sftp_unavailable", "无法打开 SFTP 子系统（设备可能未安装/启用 SFTP）: "+err.Error())
+		return fileErr(req.ID, "sftp_unavailable", "无法打开 SFTP 子系统（设备可能未安装/启用 SFTP）: "+err.Error())
 	}
-	switch reqType {
+	switch req.Type {
 	case "file.list":
-		return s.listLocked(id, rawPath)
+		return s.listLocked(req.ID, req.Path)
 	case "file.read":
-		return s.readLocked(id, rawPath)
+		return s.readLocked(req.ID, req.Path)
+	case "file.write":
+		return s.writeLocked(req)
+	case "file.create":
+		return s.createLocked(req)
 	default:
-		return fileErr(id, "bad_request", "不支持的文件操作")
+		return fileErr(req.ID, "bad_request", "不支持的文件操作")
 	}
 }
 
@@ -244,5 +272,153 @@ func (s *sftpSession) readLocked(id, rawPath string) any {
 	if looksBinary(data) {
 		return fileErr(id, "binary_file", "检测到二进制或非 UTF-8 文件，已拒绝文本预览")
 	}
-	return fileReadResult{Type: "file.read.result", ID: id, Path: clean, Size: int64(len(data)), Content: string(data)}
+	return fileReadResult{
+		Type: "file.read.result", ID: id, Path: clean, Size: int64(len(data)),
+		Modified: fi.ModTime().Unix(), SHA256: hashBytes(data), Content: string(data),
+	}
+}
+
+func hashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func validateTextContent(id, content string) ([]byte, *fileError) {
+	data := []byte(content)
+	if len(data) > maxFilePreview {
+		fe := fileErr(id, "file_too_large", fmt.Sprintf("文本内容为 %d 字节，超过 %d 字节编辑上限", len(data), maxFilePreview))
+		return nil, &fe
+	}
+	if strings.ContainsRune(content, 0) || !utf8.Valid(data) {
+		fe := fileErr(id, "binary_file", "只能保存 UTF-8 文本内容，检测到 NUL 或无效编码")
+		return nil, &fe
+	}
+	return data, nil
+}
+
+func missingCode(err error) string {
+	if os.IsNotExist(err) {
+		return "not_found"
+	}
+	return "file_error"
+}
+
+// writeLocked saves an existing text file. BaseHash, when present, is the
+// SHA-256 returned by the read that opened the editor: a mismatch means the
+// file changed on the device and the write is refused as a conflict.
+func (s *sftpSession) writeLocked(req fileRequest) any {
+	clean, err := cleanRemotePath(req.Path)
+	if err != nil || clean == "" {
+		return fileErr(req.ID, "bad_request", "必须提供文件路径")
+	}
+	data, verr := validateTextContent(req.ID, req.Content)
+	if verr != nil {
+		return *verr
+	}
+	fi, err := s.client.Stat(clean)
+	if err != nil {
+		return fileErr(req.ID, missingCode(err), fmt.Sprintf("无法读取待保存文件 %s: %v", clean, err))
+	}
+	if fi.IsDir() {
+		return fileErr(req.ID, "is_directory", "这是一个目录，不能作为文本文件保存")
+	}
+	if fi.Size() > maxFilePreview {
+		return fileErr(req.ID, "file_too_large", fmt.Sprintf("现有文件 %d 字节，超过 %d 字节编辑上限；请用终端或 scp 处理", fi.Size(), maxFilePreview))
+	}
+	// Read the current content for binary validation and conflict detection;
+	// it is also kept briefly in memory for best-effort rollback.
+	f, err := s.client.Open(clean)
+	if err != nil {
+		return fileErr(req.ID, "file_error", fmt.Sprintf("无法打开文件 %s: %v", clean, err))
+	}
+	old, rerr := io.ReadAll(io.LimitReader(f, maxFilePreview+1))
+	_ = f.Close()
+	if rerr != nil {
+		return fileErr(req.ID, "file_error", "读取现有文件失败: "+rerr.Error())
+	}
+	if len(old) > maxFilePreview {
+		return fileErr(req.ID, "file_too_large", fmt.Sprintf("现有文件超过 %d 字节编辑上限", maxFilePreview))
+	}
+	if req.BaseHash != "" && !strings.EqualFold(req.BaseHash, hashBytes(old)) {
+		return fileErr(req.ID, "conflict", "文件在打开后已被修改；请重新载入确认后再保存")
+	}
+	if looksBinary(old) {
+		return fileErr(req.ID, "binary_file", "现有文件是二进制或非 UTF-8 文本，不能在此编辑")
+	}
+	w, err := s.client.OpenFile(clean, os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		return fileErr(req.ID, "file_error", fmt.Sprintf("没有权限写入 %s: %v", clean, err))
+	}
+	n, werr := w.Write(data)
+	cerr := w.Close()
+	if werr != nil || cerr != nil || n != len(data) {
+		// Best effort: put the previous text back so a failed save does not
+		// silently leave a truncated/partial file.
+		if rf, rerr := s.client.OpenFile(clean, os.O_WRONLY|os.O_TRUNC); rerr == nil {
+			_, _ = rf.Write(old)
+			_ = rf.Close()
+		}
+		detail := werr
+		if detail == nil {
+			detail = cerr
+		}
+		if detail == nil {
+			detail = fmt.Errorf("short write (%d/%d bytes)", n, len(data))
+		}
+		return fileErr(req.ID, "file_error", "保存失败: "+detail.Error())
+	}
+	modified := fi.ModTime().Unix()
+	if st, serr := s.client.Stat(clean); serr == nil {
+		modified = st.ModTime().Unix()
+	}
+	return fileSaveResult{
+		Type: "file.save.result", ID: req.ID, Path: clean, Size: int64(len(data)),
+		Modified: modified, SHA256: hashBytes(data), Created: false,
+	}
+}
+
+// createLocked creates a brand-new text file with O_EXCL semantics. It never
+// overwrites an existing path and does not create directories.
+func (s *sftpSession) createLocked(req fileRequest) any {
+	clean, err := cleanRemotePath(req.Path)
+	if err != nil || clean == "" || clean == "/" || strings.HasSuffix(req.Path, "/") {
+		return fileErr(req.ID, "bad_request", "必须提供有效的新文件路径（不能是目录）")
+	}
+	data, verr := validateTextContent(req.ID, req.Content)
+	if verr != nil {
+		return *verr
+	}
+	if _, err := s.client.Stat(clean); err == nil {
+		return fileErr(req.ID, "already_exists", "同名文件已存在，请换一个名称或直接打开编辑")
+	} else if !os.IsNotExist(err) {
+		return fileErr(req.ID, "file_error", fmt.Sprintf("无法检查目标路径 %s: %v", clean, err))
+	}
+	w, err := s.client.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		if os.IsExist(err) {
+			return fileErr(req.ID, "already_exists", "同名文件已存在，请换一个名称或直接打开编辑")
+		}
+		return fileErr(req.ID, "file_error", fmt.Sprintf("无法新建 %s: %v", clean, err))
+	}
+	n, werr := w.Write(data)
+	cerr := w.Close()
+	if werr != nil || cerr != nil || n != len(data) {
+		_ = s.client.Remove(clean)
+		detail := werr
+		if detail == nil {
+			detail = cerr
+		}
+		if detail == nil {
+			detail = fmt.Errorf("short write (%d/%d bytes)", n, len(data))
+		}
+		return fileErr(req.ID, "file_error", "新建文件失败: "+detail.Error())
+	}
+	modified := int64(0)
+	if st, serr := s.client.Stat(clean); serr == nil {
+		modified = st.ModTime().Unix()
+	}
+	return fileSaveResult{
+		Type: "file.save.result", ID: req.ID, Path: clean, Size: int64(len(data)),
+		Modified: modified, SHA256: hashBytes(data), Created: true,
+	}
 }

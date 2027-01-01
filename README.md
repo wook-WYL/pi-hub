@@ -7,7 +7,7 @@
 - SSH 连接要开一堆工具；
 - 切换无线配网要给设备接显示器键盘；
 - 想快速查看树莓派负载、温度、磁盘、网络和占用资源的程序；
-- 想一边在网页终端操作，一边浏览远端目录、执行常用只读命令。
+- 想一边在网页终端操作，一边浏览远端目录、编辑/新建文本文件、执行常用只读命令。
 
 Pi-Hub 在 PC 上跑一个本地轻量 HTTP/WebSocket 服务，自动打开浏览器访问
 `http://127.0.0.1:8080`；设备上跑一个小 agent，广播心跳并提供 Wi-Fi 配网 API。
@@ -181,20 +181,31 @@ sudo systemctl daemon-reload
   **不返回完整命令行参数**，避免把参数里的 Token/密码暴露到界面。
 - 浏览器只在监控面板打开时轮询（约 2 秒）；关闭面板或页面不可见时暂停。
 
-### SSH 工作台
+### SSH 多终端与浮动窗口
 
 - 原有 xterm.js 终端保留，弹窗改为大尺寸工作台：连接设置可折叠，终端工具栏
   支持复制选中、粘贴、清屏、字体缩放、全屏；左侧栏可隐藏/拖动调宽。
+- 支持同一主机同时开多个独立终端标签：点「＋ 新建终端」打开连接设置并输入该会话
+  凭据后连接，标签上的 × 关闭对应终端；其它标签保持运行。每个终端是独立的 SSH
+  连接与 PTY，不共享命令历史；关闭窗口只隐藏窗口，不主动断开已有终端。
+- 性能监控和 SSH 是两个可同时存在的浮动窗口：可从监控窗口点「打开 SSH」或从 SSH
+  窗口点「性能监控」打开另一个，自动左右并排；标题栏可拖动、拖动边角可调整大小，
+  窗口会按点击自动置顶，且各自的「全屏」仍可用。关闭一个不会关闭另一个。
 - **文件**页签通过同一个已认证 SSH 连接按需打开 SFTP 子系统（不再次输入密码、
   不额外开放端口），支持目录浏览、面包屑、快捷目录、显示隐藏文件、符号链接目标、
-  文件大小/时间/权限与只读文本预览。
-  - 预览上限 **256 KB**；二进制/非 UTF-8 文件拒绝预览；单目录最多返回 1000 项。
-  - **只读**：v0.1.6 不提供上传、编辑、删除或执行远端文件。
+  文件大小/时间/权限与文本阅读/编辑。
+  - 点文件在编辑器中打开；可修改后点「保存」（或 Ctrl+S），也可点「＋ 新建文件」
+    在当前目录新建 UTF-8 文本文件。新建使用独占创建，遇到同名文件会拒绝覆盖。
+  - 文本上限 **256 KiB**；二进制/非 UTF-8 文件拒绝打开或保存；单目录最多返回
+    1000 项。保存时携带打开时的 SHA-256 基线，若远端已被其它程序修改则提示冲突并
+    拒绝覆盖（可「重新载入」）；没有上传、删除、改权限、创建目录或二进制编辑。
 - **指令**页签与终端底部快捷条提供内置只读指令：系统信息、温度、内存、磁盘、
   网络、进程 Top、失败服务、Pi-Hub Agent 状态/日志、当前目录；点击直接发送到
   当前活动终端。
 - 自定义指令保存在本机浏览器 `localStorage`（不保存密码/密钥/Token），支持
   上移/下移/删除；默认勾选「执行前确认」，内置只读指令不需确认。
+- 配网弹窗的已保存网络每项都有「连接」按钮（当前网络显示「重新连接」），通过
+  NetworkManager 直接激活已保存配置，不需要重新输入或传回 Wi-Fi 密码。
 
 ## SSH 与安全模型
 
@@ -221,9 +232,13 @@ sudo systemctl daemon-reload
   已发现设备（心跳/租约/ARP）的地址，或位于当前共享网段内，且为
   私有/回环/链路本地地址，port 有界（1–65535）；无法代理到任意内网地址。
 - 性能/进程代理沿用相同的设备与网段校验；新端点均为只读，并受 agent token 鉴权。
-  SFTP 文件浏览复用终端已经认证的 SSH `ssh.Client`，不额外保存凭据；文件名与预览
-  内容按纯文本渲染，目录/预览大小有上限。自定义快捷指令只存浏览器本地，可能含敏感
-  信息时请勿写入。
+  SFTP 文件浏览/编辑复用终端已经认证的 SSH `ssh.Client`，不额外保存凭据；写入权限
+  完全由远端 SSH 登录用户决定（不 sudo 提权），仅支持 ≤256 KiB 的 UTF-8 文本，
+  新建不覆盖已有文件，保存带 SHA-256 冲突检测。文件名与编辑内容按纯文本处理；
+  自定义快捷指令只存浏览器本地，可能含敏感信息时请勿写入。
+- 已保存 Wi-Fi 重连只把 `uuid`/`name` 发给 agent，由 agent 以参数数组执行
+  `nmcli connection up uuid|id ...`；密码由 NetworkManager 从已有配置中读取，
+  不经过浏览器，也不写入日志。
 - 配置文件（`config.json`，权限 0600）只存网卡选择、模式、SSH 用户名等偏好，
   不存任何密码、密钥或 token。
 
@@ -249,8 +264,9 @@ sudo systemctl daemon-reload
 | POST | `/api/devices/{ip}/wifi/connect?port=18080` | `{ssid, password}` 代理连接，返回 `wlan_ip` |
 | GET | `/api/devices/{ip}/wifi/saved?port=18080` | 已保存 Wi-Fi 列表 |
 | DELETE | `/api/devices/{ip}/wifi/saved?port=18080&name=` | 删除已保存网络 |
+| POST | `/api/devices/{ip}/wifi/saved/connect?port=18080` | `{uuid,name}` 激活已保存 Wi-Fi 配置（无需重新输入密码） |
 | WS | `/ws/events` | 实时推送 `{type:"state",status,devices}`（状态变化时推送，前端断开自动重连+轮询兜底） |
-| WS | `/ws/ssh?host=<ip>&port=22&user=<user>` | SSH 终端：首帧鉴权 JSON `{password}` 或 `{private_key}`，之后二进制=终端 IO，文本 JSON=`resize` / `input` / `file.list` / `file.read`（只读，文件响应同属 `file.*` 文本消息） |
+| WS | `/ws/ssh?host=<ip>&port=22&user=<user>` | SSH 终端：首帧鉴权 JSON `{password}` 或 `{private_key}`，之后二进制=终端 IO，文本 JSON=`resize` / `input` / `file.list` / `file.read` / `file.write` / `file.create`；删除/上传/任意命令类型返回 `file.error` |
 | GET | `/api/devices/{ip}/metrics?port=18080` | 代理到 agent 的最新性能快照 |
 | GET | `/api/devices/{ip}/metrics/history?port=18080&minutes=10` | 代理到 agent 的内存历史曲线（1–10 分钟） |
 | GET | `/api/devices/{ip}/processes?port=18080&sort=cpu&limit=30&offset=0&q=` | 代理到 agent 的进程列表（只返回程序名/可执行文件基名，不含命令行参数） |
@@ -266,6 +282,7 @@ sudo systemctl daemon-reload
 | POST | `/api/wifi/connect` | `{ssid, password}` 连接并轮询 IP（超时报错） |
 | GET | `/api/wifi/saved` | 已保存 Wi-Fi 配置 |
 | DELETE | `/api/wifi/saved?uuid=&name=` | 删除已保存配置 |
+| POST | `/api/wifi/saved/connect` | `{uuid,name}`：激活已保存的 Wi-Fi profile（NetworkManager 使用其已保存密码） |
 | GET | `/api/metrics` | 最新性能快照：CPU/各核/负载/频率/温度、内存、根分区/整盘 I/O、网络速率 |
 | GET | `/api/metrics/history?minutes=10` | 最近 10 分钟（2 秒采样，内存环形缓冲）历史点 |
 | GET | `/api/processes?sort=cpu&limit=30&offset=0&q=` | 进程列表；`sort=cpu|mem`、`limit` 1–100、支持程序/服务/PID 搜索 |
@@ -323,6 +340,17 @@ ARP/邻居表扫描（Linux 读 `/proc/net/arp`；Windows 用 PowerShell
 - 若 PC 和 Pi 所在 Wi-Fi 开启了客户端隔离（AP isolation，常见于校园网），
   拔掉网线后 PC 仍无法直连 Pi 的无线 IP；Pi 自身可以通过无线正常上网。此时
   请换用不隔离的网络或手机热点验证“拔线后网页访问”。
+- SSH 多终端的每个终端都是独立连接；切换或新建终端需要重新输入该连接的凭据，
+  密码/私钥发送后都会从表单清空，不用于自动重连。关闭终端标签会断开该终端对应的
+  SSH 会话。
+- SFTP 编辑/新建仅支持 ≤256 KiB 的 UTF-8 文本，由登录用户的文件权限决定能否
+  保存或新建；不支持二进制编辑、目录创建、删除、上传或改权限。打开后远端文件被
+  改动时保存会返回冲突而不覆盖，需要重新载入。
+- 已保存 Wi-Fi 重连依赖 NetworkManager 已有的 profile 和其中保存的密码；目标
+  网络不在范围、凭据失效或 profile 损坏时会返回明确错误，仍可在配网弹窗重新输入
+  密码连接。新接口需要 v0.1.7 及以上的 pi-agent。
+- 浮动窗口布局和大小仅在当前页面内存中保留，刷新后回到默认并排/居中布局；小屏
+  宽度不足并排时会改为上下堆叠，可手动拖动/调整大小。
 
 ## 开发与构建
 
@@ -400,6 +428,8 @@ sudo ./install-agent.sh
 
 Windows + Raspberry Pi 5 的测试记录：
 
+- v0.1.7：多终端、已保存 Wi-Fi 重连、SFTP 文本新建/编辑、监控/SSH 双窗口 —
+  [docs/REAL_DEVICE_TEST_v0.1.7.md](docs/REAL_DEVICE_TEST_v0.1.7.md)
 - v0.1.6：性能监控、进程/服务列表、SSH SFTP 文件浏览与快捷指令 —
   [docs/REAL_DEVICE_TEST_v0.1.6.md](docs/REAL_DEVICE_TEST_v0.1.6.md)
 - v0.1.5：NetNat/ICS、DHCP、发现与 Wi-Fi 配网修复 —

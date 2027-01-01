@@ -76,6 +76,7 @@ func New(cfg Config) *Agent {
 	a.mux.Handle("POST /api/wifi/connect", a.auth(http.HandlerFunc(a.handleConnect)))
 	a.mux.Handle("GET /api/wifi/saved", a.auth(http.HandlerFunc(a.handleSaved)))
 	a.mux.Handle("DELETE /api/wifi/saved", a.auth(http.HandlerFunc(a.handleDeleteSaved)))
+	a.mux.Handle("POST /api/wifi/saved/connect", a.auth(http.HandlerFunc(a.handleSavedConnect)))
 	a.mux.Handle("GET /api/metrics", a.auth(http.HandlerFunc(a.handleMetrics)))
 	a.mux.Handle("GET /api/metrics/history", a.auth(http.HandlerFunc(a.handleMetricsHistory)))
 	a.mux.Handle("GET /api/processes", a.auth(http.HandlerFunc(a.handleProcesses)))
@@ -513,6 +514,40 @@ func (a *Agent) handleDeleteSaved(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, model.OK(map[string]any{"deleted": true}))
+}
+
+type savedConnectRequest struct {
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+}
+
+// handleSavedConnect activates a saved Wi-Fi profile. No password is sent
+// from the browser: NetworkManager uses the secrets stored in the profile.
+func (a *Agent) handleSavedConnect(w http.ResponseWriter, r *http.Request) {
+	var req savedConnectRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body: "+err.Error())
+		return
+	}
+	req.UUID = strings.TrimSpace(req.UUID)
+	req.Name = strings.TrimSpace(req.Name)
+	if req.UUID == "" && req.Name == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "uuid or name is required")
+		return
+	}
+	if len(req.UUID) > 128 || len(req.Name) > 256 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "uuid or name is too long")
+		return
+	}
+	result, err := a.cfg.Wifi.ConnectSaved(r.Context(), req.UUID, req.Name)
+	if err != nil {
+		a.wifiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.OK(map[string]any{
+		"ssid": result.SSID, "wlan_ip": result.IP, "iface": result.Iface,
+	}))
 }
 
 func (a *Agent) handleMetrics(w http.ResponseWriter, r *http.Request) {

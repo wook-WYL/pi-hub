@@ -282,7 +282,7 @@ func TestWebSocketSSHFileListAndRead(t *testing.T) {
 		{"big", "file.read", filepath.Join(root, "large.txt"), "file_too_large"},
 		{"dirread", "file.read", filepath.Join(root, "sub"), "is_directory"},
 		{"missing", "file.list", filepath.Join(root, "does-not-exist"), "not_found"},
-		{"badop", "file.write", filepath.Join(root, "hello.txt"), "bad_request"},
+		{"badop", "file.delete", filepath.Join(root, "hello.txt"), "bad_request"},
 	} {
 		if err := ws.WriteJSON(map[string]any{"type": tc.typ, "id": tc.id, "path": tc.path}); err != nil {
 			t.Fatal(err)
@@ -291,6 +291,84 @@ func TestWebSocketSSHFileListAndRead(t *testing.T) {
 		if msg["type"] != "file.error" || msg["code"] != tc.code {
 			t.Fatalf("%s: got %v, want code %s", tc.id, msg, tc.code)
 		}
+	}
+
+	// Text editing: write existing (with hash conflict detection), create a
+	// new file, and verify the on-disk result through file.read.
+	helloPath := filepath.Join(root, "hello.txt")
+	oldHash, _ := msg["sha256"].(string) // this is the just-read hello.txt result
+	if oldHash == "" {
+		t.Fatalf("file.read.result missing sha256: %v", msg)
+	}
+	updated := "updated 树莓派 ✓\n"
+	sendFileReq := func(req map[string]any) map[string]any {
+		t.Helper()
+		if err := ws.WriteJSON(req); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := req["id"].(string)
+		return readWSFileResult(t, ws, id, &terminalEcho)
+	}
+	write1 := sendFileReq(map[string]any{
+		"type": "file.write", "id": "write1", "path": helloPath, "content": updated, "base_hash": oldHash,
+	})
+	if write1["type"] != "file.save.result" || write1["created"] != false || write1["sha256"] == oldHash {
+		t.Fatalf("write result: %v", write1)
+	}
+	read2 := sendFileReq(map[string]any{"type": "file.read", "id": "read2", "path": helloPath})
+	if read2["type"] != "file.read.result" || read2["content"] != updated {
+		t.Fatalf("read after write: %v", read2)
+	}
+	newHash, _ := read2["sha256"].(string)
+	if newHash == "" || newHash == oldHash {
+		t.Fatalf("new hash missing or unchanged: old=%q new=%q", oldHash, newHash)
+	}
+	conflict := sendFileReq(map[string]any{
+		"type": "file.write", "id": "conflict1", "path": helloPath, "content": "stale overwrite\n", "base_hash": oldHash,
+	})
+	if conflict["type"] != "file.error" || conflict["code"] != "conflict" {
+		t.Fatalf("stale write should conflict: %v", conflict)
+	}
+	read3 := sendFileReq(map[string]any{"type": "file.read", "id": "read3", "path": helloPath})
+	if read3["content"] != updated {
+		t.Fatalf("conflicting write changed the file: %v", read3)
+	}
+	binContent := sendFileReq(map[string]any{
+		"type": "file.write", "id": "write-bin", "path": helloPath, "content": "bad\x00text", "base_hash": newHash,
+	})
+	if binContent["type"] != "file.error" || binContent["code"] != "binary_file" {
+		t.Fatalf("NUL content should be rejected: %v", binContent)
+	}
+	missingWrite := sendFileReq(map[string]any{
+		"type": "file.write", "id": "write-missing", "path": filepath.Join(root, "missing.txt"), "content": "x",
+	})
+	if missingWrite["type"] != "file.error" || missingWrite["code"] != "not_found" {
+		t.Fatalf("write missing file: %v", missingWrite)
+	}
+
+	newPath := filepath.Join(root, "new.txt")
+	created := sendFileReq(map[string]any{
+		"type": "file.create", "id": "create1", "path": newPath, "content": "created ✓\n",
+	})
+	if created["type"] != "file.save.result" || created["created"] != true || created["sha256"] == "" {
+		t.Fatalf("create result: %v", created)
+	}
+	exists := sendFileReq(map[string]any{
+		"type": "file.create", "id": "create2", "path": newPath, "content": "overwrite attempt\n",
+	})
+	if exists["type"] != "file.error" || exists["code"] != "already_exists" {
+		t.Fatalf("create over existing file should fail: %v", exists)
+	}
+	readNew := sendFileReq(map[string]any{"type": "file.read", "id": "read4", "path": newPath})
+	if readNew["content"] != "created ✓\n" {
+		t.Fatalf("created file content: %v", readNew)
+	}
+	hugeCreate := sendFileReq(map[string]any{
+		"type": "file.create", "id": "create-big", "path": filepath.Join(root, "huge.txt"),
+		"content": strings.Repeat("x", maxFilePreview+1),
+	})
+	if hugeCreate["type"] != "file.error" || hugeCreate["code"] != "file_too_large" {
+		t.Fatalf("oversized create should be rejected: %v", hugeCreate)
 	}
 
 	// The terminal echo may arrive interleaved with file responses; it was

@@ -1,6 +1,12 @@
 package wifi
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestSplitTerseEscapedColons(t *testing.T) {
 	got := SplitTerse(`*:My\:SSID:AA\:BB\:CC\:DD\:EE\:FF:72:WPA2:6:2437 MHz`)
@@ -55,5 +61,47 @@ func TestParseActiveSSID(t *testing.T) {
 	}
 	if got := ParseActiveSSID(out, "wlan9"); got != "" {
 		t.Fatalf("unconnected iface got %q", got)
+	}
+}
+
+func TestConnectSavedActivatesProfileWithoutPassword(t *testing.T) {
+	for _, tc := range []struct{ uuid, name, wantUp string }{
+		{"uuid-1", "Home", "connection up uuid uuid-1"},
+		{"", "Home", "connection up id Home"},
+	} {
+		var calls [][]string
+		c := &Client{
+			Bin:    "nmcli",
+			lookup: func(string) (string, error) { return "nmcli", nil },
+			Run: func(_ context.Context, _ string, args ...string) (string, error) {
+				calls = append(calls, append([]string(nil), args...))
+				switch {
+				case len(args) >= 2 && args[0] == "connection" && args[1] == "up":
+					return "Connection successfully activated\n", nil
+				case len(args) >= 2 && args[0] == "device" && args[1] == "status":
+					return "wlan0:wifi:connected:Home\n", nil
+				case len(args) >= 2 && args[0] == "device" && args[1] == "wifi":
+					return "*:Home:wlan0\n", nil
+				}
+				return "", nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		_, err := c.ConnectSaved(ctx, tc.uuid, tc.name)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("uuid=%q name=%q: expected deadline on fake host without wlan0, got %v", tc.uuid, tc.name, err)
+		}
+		if len(calls) == 0 || strings.Join(calls[0], " ") != tc.wantUp {
+			t.Fatalf("uuid=%q name=%q: first nmcli args = %v, want %q", tc.uuid, tc.name, calls, tc.wantUp)
+		}
+		for _, args := range calls {
+			if strings.Contains(strings.Join(args, " "), "password") {
+				t.Fatalf("saved-profile activation must not pass a password: %v", args)
+			}
+		}
+	}
+	if _, err := (&Client{}).ConnectSaved(context.Background(), "", ""); err == nil {
+		t.Fatal("empty uuid and name should be rejected")
 	}
 }

@@ -372,6 +372,45 @@ func (c *Client) Connect(ctx context.Context, ssid, password string) (ConnectRes
 	}
 }
 
+// ConnectSaved activates an existing NetworkManager Wi-Fi profile without
+// asking for or passing a password. NetworkManager already has the stored
+// secrets; the profile is selected by UUID when available, otherwise by name.
+func (c *Client) ConnectSaved(ctx context.Context, uuid, name string) (ConnectResult, error) {
+	uuid, name = strings.TrimSpace(uuid), strings.TrimSpace(name)
+	if uuid == "" && name == "" {
+		return ConnectResult{}, errors.New("uuid or name is required")
+	}
+	label := name
+	if label == "" {
+		label = uuid
+	}
+	var args []string
+	if uuid != "" {
+		args = []string{"connection", "up", "uuid", uuid}
+	} else {
+		args = []string{"connection", "up", "id", name}
+	}
+	if _, err := c.run(ctx, 60*time.Second, args...); err != nil {
+		return ConnectResult{}, fmt.Errorf("activate saved Wi-Fi profile %q: %w", label, err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		curSSID, ip, iface := c.Current(ctx)
+		if ip != "" && (curSSID == label || curSSID != "") {
+			return ConnectResult{SSID: firstNonEmpty(curSSID, label), IP: ip, Iface: iface}, nil
+		}
+		if time.Now().After(deadline) {
+			return ConnectResult{SSID: label, Iface: iface},
+				fmt.Errorf("activated saved Wi-Fi profile %q but no IPv4 address appeared within 15s (DHCP may have failed; check the router)", label)
+		}
+		select {
+		case <-ctx.Done():
+			return ConnectResult{}, ctx.Err()
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+}
+
 func firstNonEmpty(a, b string) string {
 	if a != "" {
 		return a

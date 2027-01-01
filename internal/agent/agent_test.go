@@ -82,6 +82,21 @@ func TestWifiUnavailableErrorPath(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("empty ssid: %d", rec.Code)
 	}
+	// Saved-profile reconnect validates its selector and requires nmcli.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/wifi/saved/connect", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	a.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("saved connect without uuid/name: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/wifi/saved/connect", strings.NewReader(`{"uuid":"uuid-1","name":"Home"}`))
+	req.Header.Set("Content-Type", "application/json")
+	a.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "nmcli_unavailable") {
+		t.Fatalf("saved connect without nmcli: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestInfoEndpoint(t *testing.T) {

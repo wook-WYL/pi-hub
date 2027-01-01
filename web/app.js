@@ -38,6 +38,10 @@ const SSH_CMDS_KEY = "pihub-quick-commands-v1";
 const SSH_SIDEBAR_KEY = "pihub-ssh-sidebar-width";
 const SSH_FONT_KEY = "pihub-ssh-font-size";
 let sshReqSeq = 0;
+let sshForceNew = false;
+let sshEditor = null;
+let sshMaximized = false;
+let sshRestoreGeometry = null;
 
 /* ---------- theme ---------- */
 function applyTheme(theme) {
@@ -164,20 +168,35 @@ function agentAuthHeaders() {
 function agentIP(d) { return d.source_ip || d.eth_ip || d.wlan_ip || ""; }
 
 /* ---------- modals ---------- */
-function openModal(id) { $(id).classList.remove("hidden"); }
+function openModal(id) {
+  const el = $(id);
+  if (el.classList.contains("window-layer")) openFloatingWindow(id);
+  else el.classList.remove("hidden");
+}
 function closeModal(id) {
-  $(id).classList.add("hidden");
+  const el = $(id);
+  if (id === "sshModal") {
+    if (sshEditor && sshEditor.saving) { toast("文件正在保存，请稍候", true); return; }
+    if (sshEditor && sshEditorHasUnsaved() &&
+        !window.confirm("SSH 文件编辑器有未保存的修改，确定关闭窗口？")) return;
+  }
+  el.classList.add("hidden");
   if (id === "metricsModal") stopMonitoring();
   if (id === "sshModal") {
     $("sshModal").classList.remove("ssh-fullscreen");
     $("sshFullscreenBtn").textContent = "⛶ 全屏";
-    $("sshFilePreview")?.classList.add("hidden");
+    sshMaximized = false;
+    sshRestoreGeometry = null;
+    resetSSHEditor();
   }
+  if (el.classList.contains("window-layer")) layoutFloatingWindows();
 }
 document.querySelectorAll("[data-close]").forEach((b) =>
   b.addEventListener("click", () => closeModal(b.dataset.close)));
 document.querySelectorAll(".modal").forEach((m) =>
-  m.addEventListener("click", (e) => { if (e.target === m) m.classList.add("hidden"); }));
+  m.addEventListener("click", (e) => {
+    if (e.target === m && !m.classList.contains("window-layer")) closeModal(m.id);
+  }));
 
 function confirmForce(text) {
   return new Promise((resolve) => {
@@ -520,12 +539,20 @@ async function loadSavedWifi() {
   try {
     const data = await api(wifiURL(d, "saved"), { headers: wifiHeaders() });
     const saved = data.saved || [];
-    $("wifiSavedList").innerHTML = saved.length ? saved.map((s) => `
-      <li><span><b>${esc(s.name)}</b> <span class="muted small">${s.autoconnect ? "自动连接" : ""}</span></span>
-      <button class="btn small danger" data-uuid="${esc(s.uuid)}" data-name="${esc(s.name)}">删除</button></li>`).join("")
+    const currentSSID = state.wifiDevice?.wlan_ssid || "";
+    $("wifiSavedList").innerHTML = saved.length ? saved.map((s) => {
+      const current = currentSSID && s.name === currentSSID;
+      return `<li>
+        <span><b>${esc(s.name)}</b> ${current ? '<span class="badge on">当前</span>' : ""} <span class="muted small">${s.autoconnect ? "自动连接" : ""}</span></span>
+        <span class="row" style="margin:0;gap:.3rem">
+          <button class="btn small primary" data-saved-act="connect" data-uuid="${esc(s.uuid)}" data-name="${esc(s.name)}">${current ? "重新连接" : "连接"}</button>
+          <button class="btn small danger" data-saved-act="delete" data-uuid="${esc(s.uuid)}" data-name="${esc(s.name)}">删除</button>
+        </span></li>`;
+    }).join("")
       : `<li class="muted">暂无已保存网络</li>`;
-    $("wifiSavedList").querySelectorAll("button[data-uuid]").forEach((b) =>
+    $("wifiSavedList").querySelectorAll("button[data-saved-act]").forEach((b) =>
       b.addEventListener("click", async () => {
+        if (b.dataset.savedAct === "connect") { connectSavedWifi(d, b, b.dataset.uuid, b.dataset.name); return; }
         if (!confirm(`删除已保存网络「${b.dataset.name}」？`)) return;
         try {
           const q = new URLSearchParams({ uuid: b.dataset.uuid, name: b.dataset.name });
@@ -536,6 +563,47 @@ async function loadSavedWifi() {
       }));
   } catch (e) {
     $("wifiSavedList").innerHTML = `<li class="muted">读取已保存网络失败：${esc(e.message)}</li>`;
+  }
+}
+
+async function connectSavedWifi(device, btn, uuid, name) {
+  if (!device || btn.disabled) return;
+  const label = name || "已保存网络";
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "连接中…";
+  const started = Date.now();
+  $("wifiMsg").textContent = `正在激活已保存网络 ${label}…`;
+  const timer = setInterval(() => {
+    const sec = Math.floor((Date.now() - started) / 1000);
+    $("wifiMsg").textContent = `正在激活已保存网络 ${label} 并等待获取无线 IP…（${sec}s）`;
+  }, 500);
+  try {
+    const data = await api(wifiURL(device, "saved/connect"), {
+      method: "POST",
+      headers: wifiHeaders(),
+      body: JSON.stringify({ uuid: uuid || "", name: name || "" }),
+    });
+    const ssid = data.ssid || label;
+    if (state.wifiDevice && (state.wifiDevice === device || state.wifiDevice.device_id === device.device_id)) {
+      state.wifiDevice.wlan_ssid = ssid;
+      if (data.wlan_ip) state.wifiDevice.wlan_ip = data.wlan_ip;
+    }
+    $("wifiMsg").textContent = `✅ 已激活已保存网络 ${ssid}${data.wlan_ip ? "，无线 IP：" + data.wlan_ip : ""}`;
+    toast(`已连接 ${ssid}${data.wlan_ip ? "（" + data.wlan_ip + "）" : ""}`);
+    loadSavedWifi();
+    loadDevices();
+  } catch (e) {
+    $("wifiMsg").textContent = "";
+    if (e.status === 404) {
+      toast("设备上的 pi-agent 版本较旧，请升级 agent 后再使用已保存网络重连", true);
+    } else {
+      toast("重连失败：" + e.message, true);
+    }
+  } finally {
+    clearInterval(timer);
+    btn.disabled = false;
+    btn.textContent = oldText;
   }
 }
 
@@ -585,6 +653,7 @@ $("sshAuthType").addEventListener("change", (e) => {
 });
 
 function openSSH(device) {
+  sshForceNew = false;
   $("sshHost").value = device.eth_ip || device.wlan_ip || "";
   $("sshTitle").textContent = "SSH 终端 · " + device.hostname;
   openModal("sshModal");
@@ -593,6 +662,11 @@ function openSSH(device) {
     activateSession(existing.id);
     $("sshConnectDetails").open = !existing.ws;
   } else {
+    if (sshEditor) {
+      if (sshEditor.saving) { toast("文件正在保存，请稍候", true); return; }
+      if (sshEditorHasUnsaved() && !window.confirm("切换连接会关闭未保存的文件编辑，确定继续？")) return;
+      resetSSHEditor();
+    }
     // Start a new target without showing another host's terminal.
     state.activeSessionId = null;
     for (const s of state.sshSessions) s.pane.style.display = "none";
@@ -604,6 +678,34 @@ function openSSH(device) {
     renderTabs();
   }
   applySSHLayoutPrefs();
+}
+
+function prepareNewSSHTerminal() {
+  const cur = activeSSH();
+  if (cur) {
+    $("sshHost").value = cur.host;
+    $("sshPort").value = cur.port;
+    $("sshUser").value = cur.user;
+  }
+  $("sshConnectDetails").open = true;
+  $("sshPassword").value = "";
+  $("sshPassphrase").value = "";
+  sshForceNew = true;
+  $("sshHost").focus();
+  $("sshHost").select();
+  toast("已准备新建终端：输入密码或私钥后点击「连接」，将创建新的终端标签页");
+}
+
+function openMetricsForActiveSSH() {
+  const s = activeSSH();
+  if (!s) { toast("请先连接一个 SSH 终端，再打开性能监控", true); return; }
+  const device = state.devices.find((d) =>
+    agentIP(d) === s.host || d.eth_ip === s.host || d.wlan_ip === s.host || d.source_ip === s.host);
+  if (!device) {
+    toast(`设备列表中未找到 ${s.host}；请从设备卡片的「性能监控」打开`, true);
+    return;
+  }
+  openMonitoring(device);
 }
 
 async function ensureXterm() {
@@ -633,7 +735,7 @@ function renderTabs() {
   const bar = $("sshTabs");
   bar.innerHTML = state.sshSessions.map((s) => `
     <button type="button" class="ssh-tab ${s.id === state.activeSessionId ? "active" : ""}" data-id="${s.id}">
-      ${esc(s.label)}${s.ws && s.status === "connected" ? "" : "（已断开）"}<span class="close" data-close-id="${s.id}">✕</span>
+      ${esc(s.label)}${s.ws && s.status === "connected" ? "" : "（已断开）"}<span class="close" data-close-id="${s.id}" title="关闭此终端">✕</span>
     </button>`).join("");
   bar.querySelectorAll(".ssh-tab").forEach((tab) => {
     tab.addEventListener("click", (e) => {
@@ -645,8 +747,13 @@ function renderTabs() {
 }
 
 function activateSession(id) {
+  if (sshEditor && sshEditor.sessionId !== id) {
+    if (sshEditor.saving) { toast("文件正在保存，请稍候", true); return; }
+    if (sshEditorHasUnsaved() && !window.confirm("切换终端会关闭未保存的文件编辑，确定切换？")) return;
+    resetSSHEditor();
+  }
   state.activeSessionId = id;
-  $("sshFilePreview")?.classList.add("hidden");
+  if (!sshEditor) $("sshFilePreview")?.classList.add("hidden");
   for (const s of state.sshSessions) {
     s.pane.style.display = s.id === id ? "block" : "none";
   }
@@ -670,6 +777,11 @@ function activateSession(id) {
 }
 
 function closeSession(id) {
+  if (sshEditor && sshEditor.sessionId === id) {
+    if (sshEditor.saving) { toast("文件正在保存，请稍候", true); return; }
+    if (sshEditorHasUnsaved() && !window.confirm("该终端正在编辑的文件有未保存修改，确定关闭终端？")) return;
+    resetSSHEditor();
+  }
   const idx = state.sshSessions.findIndex((s) => s.id === id);
   if (idx < 0) return;
   const [s] = state.sshSessions.splice(idx, 1);
@@ -702,9 +814,12 @@ $("sshConnectBtn").addEventListener("click", async () => {
     body: JSON.stringify({ ...(state.status?.config || {}), ssh_user: user, host_key_policy: policy }),
   }).catch(() => {});
 
-  // Reuse a disconnected session pane for the same host (reconnect),
-  // otherwise create a new tab — multiple devices stay switchable.
-  let session = state.sshSessions.find((s) => s.host === host && s.port === port && !s.ws);
+  // Reuse a disconnected session pane for the same host (reconnect), unless
+  // the user explicitly asked for a new terminal. Always create a fresh tab
+  // for a new connection so multiple terminals can stay open together.
+  const forceNew = sshForceNew;
+  sshForceNew = false;
+  let session = forceNew ? null : state.sshSessions.find((s) => s.host === host && s.port === port && !s.ws);
   if (!session) {
     const pane = document.createElement("div");
     pane.className = "term-pane";
@@ -775,6 +890,7 @@ $("sshConnectBtn").addEventListener("click", async () => {
     ws.send(JSON.stringify(req));
     $("sshPassword").value = "";   // scrub secrets once sent
     $("sshPassphrase").value = "";
+    $("sshKey").value = "";
     if (session.id === state.activeSessionId) syncSSHChrome();
   };
   ws.onmessage = (ev) => {
@@ -838,13 +954,13 @@ $("sshConnectBtn").addEventListener("click", async () => {
 
 $("sshDisconnectBtn").addEventListener("click", () => {
   const s = state.sshSessions.find((x) => x.id === state.activeSessionId);
+  if (sshEditor && sshEditor.sessionId === state.activeSessionId && !closeSSHEditor()) return;
   if (s?.ws) {
     const ws = s.ws;
     s.ws = null;
     try { ws.close(); } catch (_) {}
   }
   if (s) s.status = "disconnected";
-  $("sshFilePreview").classList.add("hidden");
   syncSSHChrome();
   renderTabs();
 });
@@ -990,6 +1106,7 @@ function renderSSHFiles(s) {
   const list = $("sshFileList"), bc = $("sshFileBreadcrumb"), status = $("sshFileStatus");
   $("sshFileUpBtn").disabled = !(s && s.file && s.file.loaded && s.file.path !== "/");
   $("sshFileRefreshBtn").disabled = !(s && s.ws && s.status === "connected");
+  $("sshFileNewBtn").disabled = !(s && s.ws && s.status === "connected" && s.file && s.file.loaded);
   if (!s) {
     bc.innerHTML = '<span class="muted small">连接后显示目录</span>';
     list.innerHTML = '<div class="muted small">尚未连接</div>';
@@ -1067,10 +1184,164 @@ function requestFilePreview(s, entry) {
   f.pendingReadID = id;
   $("sshPreviewName").textContent = entry.name;
   $("sshPreviewMeta").textContent = joinRemotePath(f.path, entry.name) + " · 正在读取…";
-  $("sshPreviewContent").textContent = "";
+  $("sshPreviewContent").value = "";
+  $("sshPreviewContent").disabled = true;
+  $("sshEditorNewRow").classList.add("hidden");
+  $("sshPreviewSave").disabled = true;
+  $("sshPreviewReload").classList.add("hidden");
+  $("sshPreviewDirty").textContent = "";
+  $("sshPreviewFootMeta").textContent = "";
   $("sshFilePreview").classList.remove("hidden");
   try { s.ws.send(JSON.stringify({ type: "file.read", id, path: joinRemotePath(f.path, entry.name) })); }
-  catch (e) { f.pendingReadID = null; $("sshFilePreview").classList.add("hidden"); toast("读取文件失败：" + e.message, true); }
+  catch (e) {
+    f.pendingReadID = null;
+    $("sshFilePreview").classList.add("hidden");
+    $("sshPreviewContent").disabled = false;
+    toast("读取文件失败：" + e.message, true);
+  }
+}
+function remoteDirname(p) {
+  const i = (p || "").lastIndexOf("/");
+  return i <= 0 ? "/" : p.slice(0, i);
+}
+function sshEditorHasUnsaved() {
+  if (!sshEditor) return false;
+  const contentDirty = $("sshPreviewContent").value !== sshEditor.savedValue;
+  if (sshEditor.created) return contentDirty || $("sshNewFileName").value.trim() !== sshEditor.initialName;
+  return contentDirty;
+}
+function updateSSHEditorChrome() {
+  if (!sshEditor) return;
+  const content = $("sshPreviewContent").value;
+  const dirty = content !== sshEditor.savedValue;
+  const bytes = new TextEncoder().encode(content).length;
+  $("sshPreviewMeta").textContent = sshEditor.created
+    ? `新建文件 · 将保存到 ${activeSSH()?.file?.path || "/"}`
+    : `${sshEditor.path} · ${fmtBytes(bytes)} · 文本编辑`;
+  $("sshPreviewSave").disabled = !!sshEditor.saving;
+  $("sshPreviewSave").textContent = sshEditor.saving ? "保存中…" : "保存";
+  $("sshPreviewReload").classList.toggle("hidden", sshEditor.created);
+  const dirtyEl = $("sshPreviewDirty");
+  if (sshEditor.saving) {
+    dirtyEl.textContent = "正在保存…";
+    dirtyEl.className = "";
+  } else if (sshEditor.conflict) {
+    dirtyEl.textContent = "保存冲突：文件已被修改，请重新载入";
+    dirtyEl.className = "dirty";
+  } else {
+    dirtyEl.textContent = dirty ? "● 有未保存修改" : "已保存";
+    dirtyEl.className = dirty ? "dirty" : "";
+  }
+  $("sshPreviewFootMeta").textContent = "UTF-8 文本上限 256 KiB · Ctrl+S 保存";
+}
+function openSSHEditorFromRead(session, msg) {
+  sshEditor = {
+    sessionId: session.id, path: msg.path, name: (msg.path || "").split("/").pop() || msg.path,
+    created: false, initialName: "", baseHash: msg.sha256 || "", modified: msg.modified || 0,
+    savedValue: msg.content || "", saving: false, pendingSaveID: null, pendingContent: null, conflict: false,
+  };
+  $("sshEditorNewRow").classList.add("hidden");
+  $("sshPreviewName").textContent = sshEditor.name;
+  $("sshPreviewContent").disabled = false;
+  $("sshPreviewContent").value = sshEditor.savedValue;
+  $("sshPreviewContent").scrollTop = 0;
+  $("sshFilePreview").classList.remove("hidden");
+  updateSSHEditorChrome();
+}
+function startNewSSHFile() {
+  const s = activeSSH();
+  if (!s || !s.ws || s.ws.readyState !== WebSocket.OPEN || s.status !== "connected" || !s.file?.loaded) {
+    toast("请先连接 SSH 并打开一个目录，再新建文件", true); return;
+  }
+  if (sshEditor && sshEditor.saving) { toast("文件正在保存，请稍候", true); return; }
+  if (sshEditorHasUnsaved() && !window.confirm("当前文件有未保存修改，放弃并新建文件？")) return;
+  sshEditor = {
+    sessionId: s.id, path: "", name: "", created: true, initialName: "untitled.txt",
+    baseHash: "", modified: 0, savedValue: "", saving: false, pendingSaveID: null,
+    pendingContent: null, conflict: false,
+  };
+  $("sshNewFileName").value = sshEditor.initialName;
+  $("sshPreviewContent").value = "";
+  $("sshPreviewContent").disabled = false;
+  $("sshEditorNewRow").classList.remove("hidden");
+  $("sshPreviewName").textContent = "新建文件";
+  $("sshPreviewReload").classList.add("hidden");
+  $("sshFilePreview").classList.remove("hidden");
+  updateSSHEditorChrome();
+  setTimeout(() => { const el = $("sshNewFileName"); el.focus(); el.select(); }, 0);
+}
+function saveSSHEditor() {
+  if (!sshEditor || sshEditor.saving) return;
+  const ed = sshEditor;
+  const s = state.sshSessions.find((x) => x.id === ed.sessionId);
+  if (!s || !s.ws || s.ws.readyState !== WebSocket.OPEN || s.status !== "connected") {
+    toast("保存失败：该 SSH 会话已断开", true); return;
+  }
+  const content = $("sshPreviewContent").value;
+  const bytes = new TextEncoder().encode(content).length;
+  if (bytes > 256 * 1024) { toast(`内容 ${fmtBytes(bytes)}，超过 256 KiB 编辑上限`, true); return; }
+  let req;
+  if (ed.created) {
+    const name = $("sshNewFileName").value.trim();
+    if (!name) { toast("请填写新文件名", true); $("sshNewFileName").focus(); return; }
+    if (name === "." || name === ".." || name.includes("/") || name.includes("\\") || name.includes("\x00")) {
+      toast("文件名不能是 . 或 ..，也不能包含 / 或反斜杠", true); return;
+    }
+    req = { type: "file.create", path: joinRemotePath(s.file.path, name), content };
+  } else {
+    req = { type: "file.write", path: ed.path, content, base_hash: ed.baseHash };
+  }
+  const id = "fs-" + (++sshReqSeq);
+  req.id = id;
+  ed.saving = true; ed.pendingSaveID = id; ed.pendingContent = content; ed.conflict = false;
+  try {
+    s.ws.send(JSON.stringify(req));
+  } catch (e) {
+    ed.saving = false; ed.pendingSaveID = null; ed.pendingContent = null;
+    toast("保存请求发送失败：" + e.message, true);
+  }
+  updateSSHEditorChrome();
+}
+function reloadSSHEditor() {
+  if (!sshEditor || sshEditor.created) return;
+  if (sshEditor.saving) { toast("文件正在保存，请稍候", true); return; }
+  if (sshEditorHasUnsaved() && !window.confirm("放弃未保存的修改并重新载入？")) return;
+  const s = state.sshSessions.find((x) => x.id === sshEditor.sessionId);
+  if (!s || !s.ws || s.ws.readyState !== WebSocket.OPEN || s.status !== "connected") {
+    toast("重新载入失败：该 SSH 会话已断开", true); return;
+  }
+  const id = "fr-" + (++sshReqSeq);
+  s.file.pendingReadID = id;
+  $("sshPreviewMeta").textContent = `${sshEditor.path} · 正在重新载入…`;
+  $("sshPreviewSave").disabled = true;
+  try {
+    s.ws.send(JSON.stringify({ type: "file.read", id, path: sshEditor.path }));
+  } catch (e) {
+    s.file.pendingReadID = null;
+    toast("重新载入请求发送失败：" + e.message, true);
+    updateSSHEditorChrome();
+  }
+}
+function resetSSHEditor() {
+  sshEditor = null;
+  $("sshFilePreview").classList.add("hidden");
+  $("sshPreviewContent").value = "";
+  $("sshPreviewContent").disabled = false;
+  $("sshEditorNewRow").classList.add("hidden");
+  $("sshPreviewDirty").textContent = "";
+  $("sshPreviewFootMeta").textContent = "";
+  $("sshNewFileName").value = "";
+  $("sshPreviewSave").disabled = false;
+  $("sshPreviewSave").textContent = "保存";
+}
+function closeSSHEditor(force = false) {
+  if (!sshEditor) { $("sshFilePreview").classList.add("hidden"); return true; }
+  if (!force) {
+    if (sshEditor.saving) { toast("文件正在保存，请稍候", true); return false; }
+    if (sshEditorHasUnsaved() && !window.confirm("文件有未保存的修改，确定关闭编辑器？")) return false;
+  }
+  resetSSHEditor();
+  return true;
 }
 function handleSSHFileMessage(session, msg) {
   const f = session.file || newSSHFileState();
@@ -1084,16 +1355,44 @@ function handleSSHFileMessage(session, msg) {
   } else if (msg.type === "file.read.result") {
     if (msg.id !== f.pendingReadID) return;
     f.pendingReadID = null;
-    $("sshPreviewName").textContent = (msg.path || "").split("/").pop() || msg.path;
-    $("sshPreviewMeta").textContent = `${msg.path} · ${fmtBytes(msg.size)} · 只读预览`;
-    $("sshPreviewContent").textContent = msg.content || "";
-    $("sshPreviewContent").scrollTop = 0;
-    $("sshFilePreview").classList.remove("hidden");
+    if (session.id === state.activeSessionId) openSSHEditorFromRead(session, msg);
+  } else if (msg.type === "file.save.result") {
+    if (!sshEditor || msg.id !== sshEditor.pendingSaveID) return;
+    const ed = sshEditor;
+    const content = ed.pendingContent ?? $("sshPreviewContent").value;
+    ed.pendingSaveID = null; ed.pendingContent = null; ed.saving = false; ed.conflict = false;
+    ed.path = msg.path; ed.name = (msg.path || "").split("/").pop() || msg.path;
+    ed.created = false; ed.initialName = ""; ed.baseHash = msg.sha256 || ""; ed.modified = msg.modified || 0;
+    ed.savedValue = content;
+    $("sshEditorNewRow").classList.add("hidden");
+    $("sshPreviewName").textContent = ed.name;
+    updateSSHEditorChrome();
+    toast((msg.created ? "已新建 " : "已保存 ") + ed.name);
+    if (session.file && msg.path && remoteDirname(msg.path) === (session.file.path || "")) {
+      requestFileList(session, session.file.path, true);
+    }
   } else if (msg.type === "file.error") {
-    if (msg.id === f.pendingReadID) {
+    if (sshEditor && msg.id === sshEditor.pendingSaveID) {
+      const ed = sshEditor;
+      ed.pendingSaveID = null; ed.pendingContent = null; ed.saving = false;
+      if (msg.code === "conflict") {
+        ed.conflict = true;
+        updateSSHEditorChrome();
+        toast("保存冲突：" + msg.message, true);
+      } else {
+        updateSSHEditorChrome();
+        toast("保存失败：" + msg.message, true);
+      }
+    } else if (msg.id === f.pendingReadID) {
       f.pendingReadID = null;
-      $("sshFilePreview").classList.add("hidden");
-      toast("文件预览失败：" + msg.message, true);
+      if (sshEditor && sshEditor.sessionId === session.id) {
+        toast("重新载入失败：" + msg.message, true);
+        updateSSHEditorChrome();
+      } else {
+        $("sshFilePreview").classList.add("hidden");
+        $("sshPreviewContent").disabled = false;
+        toast("文件打开失败：" + msg.message, true);
+      }
     } else if (msg.id === f.pendingListID) {
       f.pendingListID = null; f.loading = false; f.loaded = false; f.error = msg.message || "读取目录失败";
       if (session.id === state.activeSessionId) renderSSHFiles(session);
@@ -1104,6 +1403,8 @@ function handleSSHFileMessage(session, msg) {
 function initSSHWorkbench() {
   applySSHLayoutPrefs();
   if (window.innerWidth <= 760) $("sshWorkspace").classList.add("sidebar-collapsed");
+  $("sshNewTerminalBtn").addEventListener("click", prepareNewSSHTerminal);
+  $("sshOpenMetricsBtn").addEventListener("click", openMetricsForActiveSSH);
   $("sshTabFiles").addEventListener("click", () => setSSHSide("files"));
   $("sshTabCommands").addEventListener("click", () => setSSHSide("commands"));
   $("sshSidebarToggleBtn").addEventListener("click", () => {
@@ -1124,6 +1425,7 @@ function initSSHWorkbench() {
     const s = activeSSH();
     if (s) requestFileList(s, s.file?.path || "", true);
   });
+  $("sshFileNewBtn").addEventListener("click", startNewSSHFile);
   $("sshFileHidden").addEventListener("change", (e) => {
     const s = activeSSH();
     if (s) { s.file.hidden = e.target.checked; renderSSHFiles(s); }
@@ -1142,7 +1444,25 @@ function initSSHWorkbench() {
     if (entry.is_dir) requestFileList(s, joinRemotePath(s.file.path, entry.name), true);
     else requestFilePreview(s, entry);
   });
-  $("sshPreviewClose").addEventListener("click", () => $("sshFilePreview").classList.add("hidden"));
+  $("sshPreviewClose").addEventListener("click", () => closeSSHEditor());
+  $("sshPreviewSave").addEventListener("click", saveSSHEditor);
+  $("sshPreviewReload").addEventListener("click", reloadSSHEditor);
+  $("sshPreviewContent").addEventListener("input", updateSSHEditorChrome);
+  $("sshNewFileName").addEventListener("input", updateSSHEditorChrome);
+  for (const editorId of ["sshPreviewContent", "sshNewFileName"]) {
+    $(editorId).addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveSSHEditor();
+      }
+      if (editorId === "sshPreviewContent" && e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const el = e.currentTarget;
+        el.setRangeText("  ", el.selectionStart, el.selectionEnd, "end");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+  }
   $("sshCmdForm").addEventListener("submit", (e) => {
     e.preventDefault();
     const name = $("sshCmdName").value.trim();
@@ -1157,13 +1477,7 @@ function initSSHWorkbench() {
     renderCommandPanels(activeSSH());
     toast("已添加自定义指令：" + name);
   });
-  $("sshFullscreenBtn").addEventListener("click", () => {
-    const modal = $("sshModal");
-    const on = !modal.classList.contains("ssh-fullscreen");
-    modal.classList.toggle("ssh-fullscreen", on);
-    $("sshFullscreenBtn").textContent = on ? "⛶ 退出全屏" : "⛶ 全屏";
-    fitActiveSSH();
-  });
+  $("sshFullscreenBtn").addEventListener("click", toggleSSHMaximizeWindow);
   $("sshCopyBtn").addEventListener("click", async () => {
     const s = activeSSH();
     const text = s?.term?.getSelection?.() || "";
@@ -1503,6 +1817,10 @@ function drawMetricCharts() {
 }
 
 function initMonitoringUI() {
+  $("metricsOpenSSHBtn").addEventListener("click", () => {
+    if (monitor.device) openSSH(monitor.device);
+    else toast("请先选择一台设备并打开性能监控", true);
+  });
   $("metricsToken").addEventListener("change", (e) => {
     const token = e.target.value.trim();
     if (token) sessionStorage.setItem("pihub-agent-token", token); else sessionStorage.removeItem("pihub-agent-token");
@@ -1541,12 +1859,153 @@ function initMonitoringUI() {
   });
   const closePreviewOnEscape = (e) => {
     if (e.key === "Escape" && !$("sshFilePreview").classList.contains("hidden")) {
-      $("sshFilePreview").classList.add("hidden");
+      closeSSHEditor();
     }
   };
   document.addEventListener("keydown", closePreviewOnEscape);
 }
 
+/* ---------- floating windows: SSH and monitoring can stay open together ---------- */
+const FLOAT_WINDOW_IDS = ["sshModal", "metricsModal"];
+function isWindowVisible(id) { return !$(id).classList.contains("hidden"); }
+function windowBox(id) { return id === "sshModal" ? $("sshWorkbench") : $("metricsWorkbench"); }
+function getWindowGeometry(box) {
+  const r = box.getBoundingClientRect();
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+function setWindowGeometry(id, g) {
+  const box = windowBox(id); if (!box) return;
+  box.style.left = Math.round(g.left) + "px";
+  box.style.top = Math.round(g.top) + "px";
+  box.style.width = Math.max(280, Math.round(g.width)) + "px";
+  box.style.height = Math.max(220, Math.round(g.height)) + "px";
+}
+function centerSingleWindow(id) {
+  const w = window.innerWidth, h = window.innerHeight, m = 12;
+  const width = Math.max(280, Math.min(id === "sshModal" ? 1280 : 1120, w - 2 * m));
+  const height = Math.max(220, Math.min(880, h - 2 * m));
+  setWindowGeometry(id, { left: Math.max(m, (w - width) / 2), top: Math.max(m, (h - height) / 2), width, height });
+}
+function layoutFloatingWindows() {
+  const sshOpen = isWindowVisible("sshModal"), metricsOpen = isWindowVisible("metricsModal");
+  if (sshOpen && metricsOpen) {
+    if (sshMaximized || $("sshModal").classList.contains("ssh-fullscreen")) exitSSHMaximizeWindow(false);
+    const w = window.innerWidth, h = window.innerHeight, m = 12, gap = 12;
+    const availW = w - 2 * m - gap;
+    if (availW >= 940) {
+      const sshW = Math.min(Math.max(Math.round(availW * 0.58), 560), availW - 400);
+      setWindowGeometry("sshModal", { left: m, top: m, width: sshW, height: h - 2 * m });
+      setWindowGeometry("metricsModal", { left: m + sshW + gap, top: m, width: availW - sshW, height: h - 2 * m });
+    } else {
+      const availH = Math.max(400, h - 2 * m - gap);
+      const sshH = Math.max(240, Math.round(availH * 0.58));
+      setWindowGeometry("sshModal", { left: m, top: m, width: Math.max(280, w - 2 * m), height: sshH });
+      setWindowGeometry("metricsModal", { left: m, top: m + sshH + gap, width: Math.max(280, w - 2 * m), height: Math.max(220, availH - sshH) });
+    }
+  } else if (sshOpen) {
+    if (!sshMaximized) centerSingleWindow("sshModal");
+  } else if (metricsOpen) {
+    centerSingleWindow("metricsModal");
+  }
+}
+function bringFloatingWindowToFront(id) {
+  for (const wid of FLOAT_WINDOW_IDS) $(wid).style.zIndex = wid === id ? "23" : "22";
+}
+function openFloatingWindow(id) {
+  const el = $(id);
+  const wasHidden = el.classList.contains("hidden");
+  el.classList.remove("hidden");
+  if (wasHidden) layoutFloatingWindows();
+  bringFloatingWindowToFront(id);
+  if (id === "sshModal") setTimeout(() => activeSSH()?.fit?.fit(), 50);
+  else setTimeout(drawMetricCharts, 60);
+}
+function exitSSHMaximizeWindow(restore) {
+  const modal = $("sshModal");
+  if (!sshMaximized && !modal.classList.contains("ssh-fullscreen")) return;
+  sshMaximized = false;
+  modal.classList.remove("ssh-fullscreen");
+  $("sshFullscreenBtn").textContent = "⛶ 全屏";
+  if (restore && sshRestoreGeometry) setWindowGeometry("sshModal", sshRestoreGeometry);
+  sshRestoreGeometry = null;
+}
+function toggleSSHMaximizeWindow() {
+  if (!isWindowVisible("sshModal")) return;
+  if (sshMaximized) {
+    exitSSHMaximizeWindow(true);
+  } else {
+    sshRestoreGeometry = getWindowGeometry($("sshWorkbench"));
+    sshMaximized = true;
+    $("sshModal").classList.add("ssh-fullscreen");
+    $("sshFullscreenBtn").textContent = "⛶ 退出全屏";
+    setWindowGeometry("sshModal", { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+    bringFloatingWindowToFront("sshModal");
+  }
+  fitActiveSSH();
+}
+function setupWindowDrag(id, box, handle) {
+  let drag = null;
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest && e.target.closest("button,input,textarea,select,a,summary,label")) return;
+    if (id === "sshModal" && $("sshModal").classList.contains("ssh-fullscreen")) return;
+    bringFloatingWindowToFront(id);
+    const r = box.getBoundingClientRect();
+    drag = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, left: r.left, top: r.top, width: r.width, height: r.height };
+    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    document.body.classList.add("window-dragging");
+    e.preventDefault();
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const maxLeft = Math.max(0, window.innerWidth - 120);
+    const minLeft = Math.min(0, 120 - drag.width);
+    const left = Math.max(minLeft, Math.min(maxLeft, drag.left + e.clientX - drag.startX));
+    const top = Math.max(0, Math.min(Math.max(0, window.innerHeight - 48), drag.top + e.clientY - drag.startY));
+    box.style.left = Math.round(left) + "px";
+    box.style.top = Math.round(top) + "px";
+  });
+  const stopDrag = (e) => {
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return;
+    drag = null;
+    document.body.classList.remove("window-dragging");
+    try { handle.releasePointerCapture(e?.pointerId); } catch (_) {}
+    if (id === "sshModal") fitActiveSSH();
+  };
+  handle.addEventListener("pointerup", stopDrag);
+  handle.addEventListener("pointercancel", stopDrag);
+}
+function initFloatingWindows() {
+  for (const id of FLOAT_WINDOW_IDS) {
+    const box = windowBox(id);
+    box.addEventListener("pointerdown", () => bringFloatingWindowToFront(id));
+    box.addEventListener("focusin", () => bringFloatingWindowToFront(id));
+    const handle = id === "sshModal"
+      ? $("sshWorkbench").querySelector(".ssh-titlebar")
+      : $("metricsWorkbench").querySelector(".card-head");
+    setupWindowDrag(id, box, handle);
+  }
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => { if (isWindowVisible("metricsModal")) drawMetricCharts(); }).observe($("metricsWorkbench"));
+  }
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (isWindowVisible("sshModal") && isWindowVisible("metricsModal")) layoutFloatingWindows();
+      else if (isWindowVisible("sshModal")) {
+        if (sshMaximized) setWindowGeometry("sshModal", { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+        else centerSingleWindow("sshModal");
+      } else if (isWindowVisible("metricsModal")) {
+        centerSingleWindow("metricsModal");
+      }
+      if (isWindowVisible("metricsModal")) drawMetricCharts();
+      if (isWindowVisible("sshModal")) fitActiveSSH();
+    }, 100);
+  });
+}
+
+initFloatingWindows();
 initSSHWorkbench();
 initMonitoringUI();
 

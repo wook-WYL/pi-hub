@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -214,6 +215,36 @@ func TestMetricsProxyForwardsAllowedQuery(t *testing.T) {
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/devices/192.168.50.42/metrics", nil))
 	if rec.Code != 403 {
 		t.Fatalf("unknown metrics IP: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWifiSavedConnectProxyForwardsPostBody(t *testing.T) {
+	s := testServer(t)
+	var gotMethod, gotPath, gotQuery, gotAuth, gotBody string
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotQuery, gotAuth = r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization")
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		fmt.Fprint(w, `{"ok":true,"data":{"ssid":"Home","wlan_ip":"172.20.10.6","iface":"wlan0"}}`)
+	}))
+	defer fake.Close()
+	var port int
+	fmt.Sscanf(strings.TrimPrefix(fake.URL, "http://127.0.0.1:"), "%d", &port)
+	s.Discovery().IngestHeartbeat(model.Heartbeat{
+		DeviceID: "rpi-wifi-saved", Hostname: "pi", EthIP: "127.0.0.1", AgentPort: port,
+	}, "127.0.0.1")
+	path := fmt.Sprintf("/api/devices/rpi-wifi-saved/wifi/saved/connect?port=%d", port)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"uuid":"uuid-1","name":"Home"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer tok-wifi")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("saved connect proxy: %d %s", rec.Code, rec.Body.String())
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/wifi/saved/connect" || gotQuery != "" ||
+		gotAuth != "Bearer tok-wifi" || gotBody != `{"uuid":"uuid-1","name":"Home"}` {
+		t.Fatalf("proxied method=%q path=%q query=%q auth=%q body=%q", gotMethod, gotPath, gotQuery, gotAuth, gotBody)
 	}
 }
 

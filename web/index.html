@@ -107,15 +107,15 @@
       <button id="wifiConnectBtn" class="btn primary" type="button">连接</button>
       <span id="wifiMsg" class="muted"></span>
     </div>
-    <h3>已保存网络</h3>
+    <h3>已保存网络 <span class="muted small">（可直接重新连接，无需再次输入密码）</span></h3>
     <ul id="wifiSavedList" class="wifi-list"></ul>
   </div>
 </div>
 
 <!-- SSH terminal modal -->
-<div id="sshModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sshTitle">
+<div id="sshModal" class="modal window-layer hidden" role="dialog" aria-modal="false" aria-labelledby="sshTitle">
   <div class="modal-box ssh-workbench" id="sshWorkbench">
-    <div class="ssh-titlebar">
+    <div class="ssh-titlebar window-drag-handle" title="拖动窗口">
       <div class="ssh-title-left">
         <h2 id="sshTitle">SSH 终端</h2>
         <span id="sshStatus" class="status-pill">未连接</span>
@@ -166,6 +166,8 @@
       <div class="ssh-toolbar">
         <div id="sshTabs" class="ssh-tabs"></div>
         <div class="ssh-tools">
+          <button id="sshNewTerminalBtn" class="btn small primary" type="button" title="新建独立 SSH 会话（需要输入该会话凭据）">＋ 新建终端</button>
+          <button id="sshOpenMetricsBtn" class="btn small ghost" type="button" title="打开当前主机的性能监控（不关闭 SSH 窗口）">性能监控</button>
           <button id="sshSidebarToggleBtn" class="btn small ghost" type="button" title="显示或隐藏侧栏">☰ 侧栏</button>
           <button id="sshCopyBtn" class="btn small ghost" type="button" title="复制终端选中文本">复制</button>
           <button id="sshPasteBtn" class="btn small ghost" type="button" title="粘贴到终端">粘贴</button>
@@ -191,7 +193,10 @@
               <button id="sshFileRefreshBtn" class="btn tiny" type="button" title="刷新目录">↻</button>
             </div>
             <div id="sshFileBreadcrumb" class="file-breadcrumb"><span class="muted small">连接后显示目录</span></div>
-            <label class="check small"><input id="sshFileHidden" type="checkbox"> 显示隐藏文件</label>
+            <div class="file-filter-row">
+              <label class="check small"><input id="sshFileHidden" type="checkbox"> 显示隐藏文件</label>
+              <button id="sshFileNewBtn" class="btn tiny" type="button" title="在当前目录新建文本文件">＋ 新建文件</button>
+            </div>
             <div id="sshFileList" class="file-list"><div class="muted small">尚未连接</div></div>
             <div id="sshFileStatus" class="muted tiny file-status"></div>
           </div>
@@ -216,25 +221,35 @@
       </div>
       <div id="sshFilePreview" class="file-preview hidden">
         <div class="file-preview-head">
-          <div><strong id="sshPreviewName"></strong> <span id="sshPreviewMeta" class="muted small"></span></div>
-          <button id="sshPreviewClose" class="btn small ghost" type="button">关闭预览</button>
+          <div class="file-preview-title"><strong id="sshPreviewName"></strong> <span id="sshPreviewMeta" class="muted small"></span></div>
+          <div class="row" style="margin:0;gap:.3rem">
+            <button id="sshPreviewSave" class="btn small primary" type="button" title="保存到设备 (Ctrl+S)">保存</button>
+            <button id="sshPreviewReload" class="btn small ghost" type="button" title="重新读取远端文件">重新载入</button>
+            <button id="sshPreviewClose" class="btn small ghost" type="button">关闭</button>
+          </div>
         </div>
-        <pre id="sshPreviewContent"></pre>
+        <div id="sshEditorNewRow" class="editor-new-row hidden">
+          <label>新文件名 <input id="sshNewFileName" type="text" maxlength="255" placeholder="例如 notes.md" autocomplete="off" spellcheck="false"></label>
+          <span class="muted tiny">将保存到当前目录；不会覆盖同名文件</span>
+        </div>
+        <textarea id="sshPreviewContent" class="file-editor" spellcheck="false" wrap="off" aria-label="文件内容"></textarea>
+        <div class="file-preview-foot muted tiny"><span id="sshPreviewDirty"></span><span id="sshPreviewFootMeta"></span></div>
       </div>
     </div>
   </div>
 </div>
 
 <!-- Performance monitoring modal -->
-<div id="metricsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="metricsTitle">
-  <div class="modal-box monitor-box">
-    <div class="card-head">
+<div id="metricsModal" class="modal window-layer hidden" role="dialog" aria-modal="false" aria-labelledby="metricsTitle">
+  <div class="modal-box monitor-box" id="metricsWorkbench">
+    <div class="card-head window-drag-handle" title="拖动窗口">
       <div>
         <h2 id="metricsTitle">性能监控</h2>
         <p id="metricsSubtitle" class="muted small"></p>
       </div>
       <div class="row" style="margin:0">
         <span id="metricsUpdated" class="muted small"></span>
+        <button id="metricsOpenSSHBtn" class="btn small" type="button" title="为当前监控设备打开 SSH 终端（不关闭监控窗口）">打开 SSH</button>
         <button class="btn ghost" type="button" data-close="metricsModal" title="关闭">✕</button>
       </div>
     </div>

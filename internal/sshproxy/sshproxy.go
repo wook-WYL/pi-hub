@@ -109,7 +109,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
-	ws.SetReadLimit(1 << 20) // private keys fit comfortably
+	ws.SetReadLimit(4 << 20) // private keys and a 256 KiB text save (worst-case JSON escaping) fit
 
 	var writeMu sync.Mutex
 	sendControl := func(msg controlMessage) {
@@ -370,12 +370,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		case websocket.TextMessage:
 			var ctrl struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-				Path string `json:"path"`
-				Cols int    `json:"cols"`
-				Rows int    `json:"rows"`
-				Data string `json:"data"`
+				Type     string `json:"type"`
+				ID       string `json:"id"`
+				Path     string `json:"path"`
+				Content  string `json:"content"`
+				BaseHash string `json:"base_hash"`
+				Cols     int    `json:"cols"`
+				Rows     int    `json:"rows"`
+				Data     string `json:"data"`
 			}
 			if err := json.Unmarshal(data, &ctrl); err != nil {
 				continue
@@ -387,19 +389,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			case "input":
 				_, _ = stdin.Write([]byte(ctrl.Data))
-			case "file.list", "file.read":
-				reqType, reqID, reqPath := ctrl.Type, ctrl.ID, ctrl.Path
-				go func() {
-					sendJSON(sftpSess.Handle(reqType, reqID, reqPath))
-				}()
 			default:
-				// Unknown file.* operations are answered with a
-				// read-only bad_request error instead of silence.
-				// sftpSession.Handle only implements list/read.
+				// File messages share the WebSocket with terminal IO.
+				// Handle serializes SFTP access; unknown operations
+				// return a bad_request file.error instead of silence.
 				if strings.HasPrefix(ctrl.Type, "file.") {
-					reqType, reqID, reqPath := ctrl.Type, ctrl.ID, ctrl.Path
+					req := fileRequest{
+						Type: ctrl.Type, ID: ctrl.ID, Path: ctrl.Path,
+						Content: ctrl.Content, BaseHash: ctrl.BaseHash,
+					}
 					go func() {
-						sendJSON(sftpSess.Handle(reqType, reqID, reqPath))
+						sendJSON(sftpSess.Handle(req))
 					}()
 				}
 			}
